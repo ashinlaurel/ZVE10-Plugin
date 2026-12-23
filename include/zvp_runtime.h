@@ -49,6 +49,7 @@
 #if ZVP_ENABLE_AWB_PATCH
 #include "zvp_awb_patch.h"
 #endif
+#include "zvp_rec_button.h"
 #if ZVP_FEAT_REC_LOCK
 #include "zvp_rec_lock.h"
 #endif
@@ -537,6 +538,9 @@ typedef struct zvp_runtime {
 #if ZVP_ENABLE_AWB_PATCH
     bool awb_opt_enabled;     /* 白平衡优化开关（默认关闭，随 prefs v18 持久化） */
 #endif
+    zvp_recbtn_ctx_t   rec_button;
+    uint32_t           handled_rec_press_seq;
+    uint32_t           handled_rec_hold_seq;
 #if ZVP_FEAT_REC_LOCK
     zvp_rec_lock_ctx_t rec_lock;
     uint32_t           handled_awb_lock_seq;

@@ -1,5 +1,6 @@
 #include <math.h>
 #include "zvp_core.h"
+#include "zvp_rec_button.h"
 #include "zvp_abi.h"
 #if ZVP_FEAT_SOUND
 #include "zvp_sound.h"
@@ -11720,6 +11721,152 @@ static void test_rec_lock_state_machine_and_zoom_lever(void)
 }
 #endif /* ZVP_FEAT_REC_LOCK */
 
+static uint8_t s_recbtn_file[64];
+static size_t s_recbtn_len;
+static int recbtn_read(const char *path, void *buf, size_t cap, size_t *out_len)
+{
+    assert(strcmp(path, ZVP_RECBTN_CFG_PATH) == 0);
+    if (s_recbtn_len == 0u || s_recbtn_len > cap) return -1;
+    memcpy(buf, s_recbtn_file, s_recbtn_len);
+    *out_len = s_recbtn_len;
+    return 0;
+}
+static int recbtn_write(const char *dir, const char *path, const void *buf, size_t len)
+{
+    (void)dir;
+    assert(strcmp(path, ZVP_RECBTN_CFG_PATH) == 0 && len <= sizeof(s_recbtn_file));
+    memcpy(s_recbtn_file, buf, len);
+    s_recbtn_len = len;
+    return 0;
+}
+static int recbtn_remove(const char *path)
+{
+    (void)path;
+    s_recbtn_len = 0u;
+    return 0;
+}
+
+static void test_rec_button(void)
+{
+    /* 1. 配置：缺失/损坏 -> 原厂录像键；保存后可读回；恢复出厂删除文件 */
+    const zvp_recbtn_ops_t ops = {recbtn_read, recbtn_write, recbtn_remove};
+    zvp_recbtn_ctx_t c;
+    zvp_recbtn_init(&c, &ops);
+    assert(!c.enabled);
+    assert(zvp_recbtn_resolve(&c, false, false, false) == ZVP_RECBTN_NONE);
+    assert(zvp_recbtn_set_enabled(&c, true) == 0);
+#if ZVP_FEAT_LUT
+    assert(zvp_recbtn_resolve(&c, false, false, false) == ZVP_RECBTN_NEXT_FAVORITE);
+    assert(zvp_recbtn_resolve(&c, true, true, false) == ZVP_RECBTN_FILTER_DRAWER);
+#endif
+    c.action[ZVP_RECBTN_SLOT_MOVIE_PRESS] = ZVP_RECBTN_NONE;
+    assert(zvp_recbtn_resolve(&c, false, true, false) == ZVP_RECBTN_NONE);
+    /* 双向循环只停在可用动作上，且整圈回到起点 */
+    for (int dir = -1; dir <= 1; dir += 2) {
+        int steps = 0;
+        do {
+            assert(zvp_recbtn_cycle_action(&c, ZVP_RECBTN_SLOT_MOVIE_PRESS, dir) == 0);
+            assert(zvp_recbtn_action_available((zvp_recbtn_action_t)c.action[ZVP_RECBTN_SLOT_MOVIE_PRESS]));
+            steps++;
+        } while (c.action[ZVP_RECBTN_SLOT_MOVIE_PRESS] != ZVP_RECBTN_NONE && steps < 20);
+        assert(steps <= (int)ZVP_RECBTN_ACTION_COUNT);
+    }
+    /* 录像进行中任何动作都不执行 */
+    for (int m = 0; m < 2; ++m) {
+        assert(zvp_recbtn_resolve(&c, false, m, true) == ZVP_RECBTN_NONE);
+        assert(zvp_recbtn_resolve(&c, true, m, true) == ZVP_RECBTN_NONE);
+    }
+    zvp_recbtn_ctx_t r;
+    zvp_recbtn_init(&r, &ops);
+    assert(r.enabled && memcmp(r.action, c.action, sizeof(r.action)) == 0);
+    s_recbtn_file[8] ^= 1u;
+    zvp_recbtn_init(&r, &ops);
+    assert(!r.enabled);
+    assert(zvp_recbtn_reset_factory(&c) == 0 && !c.enabled && s_recbtn_len == 0u);
+
+    /* 2. 按键：未启用时完全透传 */
+    zvp_input_state_t st;
+    zvp_input_init(&st, ZVP_KEY_C1_DEFAULT);
+    const uint32_t K = ZVP_KEY_MOVIE_REC;
+    assert(zvp_input_process_key(&st, K, true, 1000u) == ZVP_ACT_NONE);
+    assert(zvp_input_process_key(&st, K, false, 1100u) == ZVP_ACT_NONE);
+    assert(!zvp_input_rec_owns_event(&st, K | 2u, 1100u));
+
+    /* 短按：松手触发一次；重复包不重复触发 */
+    zvp_input_set_rec_custom_enabled(&st, true);
+    assert(zvp_input_process_key(&st, K, true, 2000u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, K, true, 2010u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_tick(&st, 2400u) == ZVP_ACT_NONE);
+    assert(st.rec_press_seq == 0u && zvp_input_rec_owns_event(&st, K | 2u, 2400u));
+    assert(zvp_input_process_key(&st, K, false, 2450u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, K, false, 2455u) == ZVP_ACT_CONSUME_SYS);
+    assert(st.rec_press_seq == 1u && st.rec_hold_seq == 0u);
+    assert(zvp_input_rec_owns_event(&st, K | 1u, 2500u));
+    assert(!zvp_input_rec_owns_event(&st, 0x15010032u, 2500u)); /* 快门绝不拦截 */
+    assert(!zvp_input_rec_owns_event(&st, K | 2u, 3000u));
+
+    /* 长按：按住期间由 tick 触发一次，松手不再触发短按；无 tick 时松手补触发 */
+    (void)zvp_input_process_key(&st, K, true, 4000u);
+    (void)zvp_input_tick(&st, 4499u);
+    assert(st.rec_hold_seq == 0u);
+    (void)zvp_input_tick(&st, 4500u);
+    (void)zvp_input_tick(&st, 4600u);
+    (void)zvp_input_process_key(&st, K, false, 4700u);
+    assert(st.rec_hold_seq == 1u && st.rec_press_seq == 1u);
+    (void)zvp_input_process_key(&st, K, true, 5000u);
+    (void)zvp_input_process_key(&st, K, false, 5800u);
+    assert(st.rec_hold_seq == 2u && st.rec_press_seq == 1u);
+
+    /* 菜单、回放、原厂界面：吞掉但不触发 */
+    bool *const blockers[] = {&st.menu_visible, &st.playback_active, &st.native_ui_open,
+                              &st.mode_dial_visible, &st.mode_dial_applying};
+    for (size_t i = 0u; i < sizeof(blockers) / sizeof(blockers[0]); ++i) {
+        *blockers[i] = true;
+        assert(zvp_input_process_key(&st, K, true, 6000u) == ZVP_ACT_CONSUME_SYS);
+        assert(zvp_input_process_key(&st, K, false, 6100u) == ZVP_ACT_CONSUME_SYS);
+        (void)zvp_input_process_key(&st, K, true, 6200u);
+        (void)zvp_input_tick(&st, 6900u);
+        (void)zvp_input_process_key(&st, K, false, 7000u);
+        *blockers[i] = false;
+    }
+    assert(st.rec_hold_seq == 2u && st.rec_press_seq == 1u);
+
+    /* 抽屉打开时仍可切换/关闭滤镜 */
+    st.lut_drawer_open = true;
+    (void)zvp_input_process_key(&st, K, true, 8000u);
+    assert(zvp_input_process_key(&st, K, false, 8100u) == ZVP_ACT_CONSUME_SYS);
+    assert(st.rec_press_seq == 2u && st.lut_drawer_open);
+    st.lut_drawer_open = false;
+
+    /* 按住时改回原厂：松开仍吃掉，之后完全透传；快门全程不受影响 */
+    (void)zvp_input_process_key(&st, K, true, 9000u);
+    assert(zvp_input_process_key(&st, 0x15010030u, true, 9010u) == ZVP_ACT_NONE);
+    zvp_input_set_rec_custom_enabled(&st, false);
+    assert(zvp_input_process_key(&st, K, false, 9100u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, K, true, 9200u) == ZVP_ACT_NONE);
+
+#if ZVP_FEAT_LUT
+    /* 3. 收藏循环：同槽序、两向回绕、跳过非收藏 */
+    static zvp_lut_ctx_t lut;
+    memset(&lut, 0, sizeof(lut));
+    lut.initialized = true;
+    lut.num_slots = 6u;
+    assert(zvp_lut_adjacent_favorite(&lut, 1) == 0u);
+    lut.favorite[2] = lut.favorite[5] = true;
+    assert(zvp_lut_adjacent_favorite(&lut, 1) == 2u);
+    lut.active_sel = 2u;
+    assert(zvp_lut_adjacent_favorite(&lut, 1) == 5u && zvp_lut_adjacent_favorite(&lut, -1) == 5u);
+    lut.active_sel = 5u;
+    assert(zvp_lut_adjacent_favorite(&lut, 1) == 2u);
+    lut.active_sel = 3u;
+    assert(zvp_lut_adjacent_favorite(&lut, -1) == 2u);
+    lut.favorite[5] = false;
+    lut.active_sel = 2u;
+    assert(zvp_lut_adjacent_favorite(&lut, 1) == 2u);
+#endif
+    printf("  [OK] test_rec_button\n");
+}
+
 static void test_fsys_fat32_83_helpers(void)
 {
     /* 1. 合法 8.3 段 */
@@ -11771,6 +11918,7 @@ int main(void)
 #endif
     test_input_c1_and_flip();
     test_skip_sq_mode_remap();
+    test_rec_button();
 #if ZVP_FEAT_HIRES
     test_movie_snapshot_persist_and_guard();
 #endif

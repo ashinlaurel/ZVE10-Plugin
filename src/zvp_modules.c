@@ -1,6 +1,8 @@
 #include <string.h>
 #include "zvp_module.h"
 #include "zvp_runtime.h"
+#include "hal/zvp_hal.h"
+#include "ui/zvp_ui_internal.h"
 #if ZVP_FEAT_PB_FOCUS
 #include "zvp_pb_focus.h"
 #endif
@@ -1353,6 +1355,159 @@ static const zvp_module_t k_mod_rec_lock = {
 };
 #endif /* ZVP_FEAT_REC_LOCK */
 
+/* ---- 机顶 REC 键自定义：输入线程只计数，动作全部在 UI 主线程执行 ---- */
+static int mod_rec_button_init(zvp_runtime_t *rt, uint32_t c1_code)
+{
+    (void)c1_code;
+    const zvp_recbtn_ops_t ops = {
+        .read_file         = zvp_hal_read_file,
+        .atomic_write_file = zvp_hal_atomic_write_file,
+        .remove_file       = zvp_hal_remove_file,
+    };
+    zvp_recbtn_init(&rt->rec_button, &ops);
+    zvp_input_set_rec_custom_enabled(&rt->input, rt->rec_button.enabled);
+    rt->handled_rec_press_seq = __atomic_load_n(&rt->input.rec_press_seq, __ATOMIC_ACQUIRE);
+    rt->handled_rec_hold_seq  = __atomic_load_n(&rt->input.rec_hold_seq, __ATOMIC_ACQUIRE);
+    zvp_logf("[recbtn] init custom=%d photo=%u/%u movie=%u/%u", rt->rec_button.enabled ? 1 : 0,
+             (unsigned)rt->rec_button.action[ZVP_RECBTN_SLOT_PHOTO_PRESS],
+             (unsigned)rt->rec_button.action[ZVP_RECBTN_SLOT_PHOTO_HOLD],
+             (unsigned)rt->rec_button.action[ZVP_RECBTN_SLOT_MOVIE_PRESS],
+             (unsigned)rt->rec_button.action[ZVP_RECBTN_SLOT_MOVIE_HOLD]);
+    return 0;
+}
+
+#if ZVP_FEAT_LUT
+static void recbtn_toggle_drawer(zvp_runtime_t *rt)
+{
+    bool open = !rt->input.lut_drawer_open;
+    zvp_input_set_lut_drawer_open(&rt->input, open);
+    zvp_runtime_handle_action_mask(ZVP_ACT_TOGGLE_LUT_DRAWER);
+}
+
+static void recbtn_run_filter_action(zvp_runtime_t *rt, zvp_recbtn_action_t action)
+{
+#if ZVP_FEAT_FILM_BRACKET
+    if (zvp_fbrk_is_active(&rt->fbrk)) {
+        return; /* 胶片包围正在接管滤镜槽位 */
+    }
+#endif
+    if (action == ZVP_RECBTN_FILTER_DRAWER) {
+        recbtn_toggle_drawer(rt);
+        return;
+    }
+    uint32_t sel = 0u;
+    if (action == ZVP_RECBTN_FILTER_TOGGLE) {
+        if (rt->lut.active_sel == 0u) {
+            uint32_t last = rt->lut_last_nonzero_sel;
+            sel = (last > 0u && last < rt->lut.num_slots) ? last : 1u;
+        }
+    } else {
+        sel = zvp_lut_adjacent_favorite(&rt->lut, action == ZVP_RECBTN_NEXT_FAVORITE ? 1 : -1);
+        if (sel == 0u) {
+            /* 尚无收藏：打开抽屉让用户先收藏，而不是毫无反应 */
+            if (!rt->input.lut_drawer_open) {
+                recbtn_toggle_drawer(rt);
+            }
+            return;
+        }
+        if (sel == rt->lut.active_sel) {
+            return;
+        }
+    }
+    if (rt->lut.active_sel > 0u) {
+        rt->lut_last_nonzero_sel = rt->lut.active_sel;
+    }
+    zvp_ui_lut_trigger_preview_slot(rt, sel, false, "rec_button");
+}
+#endif /* ZVP_FEAT_LUT */
+
+static void recbtn_run(zvp_runtime_t *rt, bool hold)
+{
+    bool movie_mode = false;
+    bool recording = false;
+#if ZVP_FEAT_ZOOM_LEVER
+    zvp_shoot_state_t ss;
+    zvp_bridge_read_shoot_state(&ss);
+    movie_mode = ss.movie_mode;
+    recording = ss.recording;
+#else
+    recording = zvp_hal_is_movie_recording();
+#endif
+    zvp_recbtn_action_t action = zvp_recbtn_resolve(&rt->rec_button, hold, movie_mode, recording);
+    zvp_logf("[recbtn] %s movie=%d recording=%d -> action=%d", hold ? "hold" : "press",
+             movie_mode ? 1 : 0, recording ? 1 : 0, (int)action);
+    switch (action) {
+#if ZVP_FEAT_LUT
+    case ZVP_RECBTN_NEXT_FAVORITE:
+    case ZVP_RECBTN_PREV_FAVORITE:
+    case ZVP_RECBTN_FILTER_DRAWER:
+    case ZVP_RECBTN_FILTER_TOGGLE:
+        recbtn_run_filter_action(rt, action);
+        break;
+#endif
+#if ZVP_FEAT_REC_LOCK
+    case ZVP_RECBTN_AWB_LOCK:
+        __atomic_add_fetch(&rt->input.awb_lock_toggle_seq, 1u, __ATOMIC_RELEASE);
+        break;
+#endif
+#if ZVP_FEAT_SAFETY_SHUTTER
+    case ZVP_RECBTN_SAFETY_SHUTTER:
+        zvp_runtime_handle_action_mask(ZVP_ACT_CYCLE_SAFETY_SHUTTER);
+        break;
+#endif
+#if ZVP_FEAT_POSE_GUIDE
+    case ZVP_RECBTN_POSE_GUIDE:
+        zvp_runtime_handle_action_mask(ZVP_ACT_CYCLE_POSE_GUIDE);
+        break;
+#endif
+    default:
+        break;
+    }
+}
+
+static bool mod_rec_button_tick(zvp_runtime_t *rt, uint64_t now_ms,
+                                bool *out_need_ui_refresh, bool *out_need_overlay_sync)
+{
+    (void)now_ms;
+    (void)out_need_ui_refresh;
+    (void)out_need_overlay_sync;
+    uint32_t press = __atomic_load_n(&rt->input.rec_press_seq, __ATOMIC_ACQUIRE);
+    uint32_t hold  = __atomic_load_n(&rt->input.rec_hold_seq, __ATOMIC_ACQUIRE);
+    bool do_press = press != rt->handled_rec_press_seq;
+    bool do_hold  = hold != rt->handled_rec_hold_seq;
+    rt->handled_rec_press_seq = press;
+    rt->handled_rec_hold_seq  = hold;
+    if (!rt->guard_cleared || rt->input.menu_visible || zvp_runtime_is_power_quiescing()) {
+        return false;
+    }
+    if (do_press) recbtn_run(rt, false);
+    if (do_hold)  recbtn_run(rt, true);
+    return false;
+}
+
+static bool mod_rec_button_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
+{
+    (void)now_ms;
+    return rt->input.rec_is_down ||
+           __atomic_load_n(&rt->input.rec_press_seq, __ATOMIC_ACQUIRE) != rt->handled_rec_press_seq ||
+           __atomic_load_n(&rt->input.rec_hold_seq, __ATOMIC_ACQUIRE) != rt->handled_rec_hold_seq;
+}
+
+static int mod_rec_button_reset_factory(zvp_runtime_t *rt)
+{
+    int rc = zvp_recbtn_reset_factory(&rt->rec_button);
+    zvp_input_set_rec_custom_enabled(&rt->input, false);
+    return rc;
+}
+
+static const zvp_module_t k_mod_rec_button = {
+    .name            = "rec_button",
+    .init            = mod_rec_button_init,
+    .tick            = mod_rec_button_tick,
+    .needs_fast_tick = mod_rec_button_needs_fast_tick,
+    .reset_factory   = mod_rec_button_reset_factory,
+};
+
 static const zvp_module_t k_mod_input = {
     .name            = "input",
     .init            = mod_input_init,
@@ -1415,6 +1570,7 @@ static const zvp_module_t *const k_modules[] = {
     &k_mod_rec_lock,
 #endif
     &k_mod_input,
+    &k_mod_rec_button, /* 必须在 input 之后：zvp_input_init 会清零输入状态 */
 };
 
 const zvp_module_t *const *zvp_modules_get(size_t *out_count)

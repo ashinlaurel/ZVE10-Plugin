@@ -661,6 +661,63 @@ void zvp_input_set_lut_ruler_active(zvp_input_state_t *st, bool active)
     }
 }
 
+void zvp_input_set_rec_custom_enabled(zvp_input_state_t *st, bool enable)
+{
+    if (st) {
+        st->rec_custom_enabled = enable;
+    }
+}
+
+#define ZVP_REC_EVENT_TAIL_MS 300u
+
+bool zvp_input_rec_owns_event(const zvp_input_state_t *st, uint32_t event, uint64_t now_ms)
+{
+    if (!st || !st->rec_custom_enabled || (event & ~0xFu) != ZVP_KEY_MOVIE_REC) {
+        return false;
+    }
+    return st->rec_is_down ||
+           (st->rec_release_ms != 0u && now_ms >= st->rec_release_ms &&
+            (now_ms - st->rec_release_ms) < ZVP_REC_EVENT_TAIL_MS);
+}
+
+static void rec_fire_hold_if_due(zvp_input_state_t *st, uint64_t now_ms)
+{
+    if (st->rec_is_down && !st->rec_long_fired && now_ms >= st->rec_press_ms &&
+        (now_ms - st->rec_press_ms) >= ZVP_C1_LONG_PRESS_MS) {
+        st->rec_long_fired = true;
+        if (!st->rec_blocked) {
+            __atomic_add_fetch(&st->rec_hold_seq, 1u, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+/* 自定义 REC 键：启用后任何界面都吞掉按下与松开，绝不启动录像；
+ * 短按在松手时触发、按满 500ms 触发长按，两者互斥。 */
+static uint32_t process_rec_key(zvp_input_state_t *st, bool is_press, uint64_t now_ms)
+{
+    if (is_press) {
+        if (!st->rec_is_down) {
+            st->rec_press_ms = now_ms;
+            st->rec_long_fired = false;
+            st->rec_blocked = st->menu_visible || st->playback_active || st->native_ui_open ||
+                              st->mode_dial_visible || st->mode_dial_applying;
+            st->rec_is_down = true;
+        } else {
+            rec_fire_hold_if_due(st, now_ms);
+        }
+        return ZVP_ACT_CONSUME_SYS;
+    }
+    if (st->rec_is_down) {
+        rec_fire_hold_if_due(st, now_ms);
+        if (!st->rec_long_fired && !st->rec_blocked) {
+            __atomic_add_fetch(&st->rec_press_seq, 1u, __ATOMIC_RELEASE);
+        }
+        st->rec_is_down = false;
+        st->rec_release_ms = now_ms;
+    }
+    return ZVP_ACT_CONSUME_SYS;
+}
+
 bool zvp_input_can_open_lut_drawer(const zvp_input_state_t *st)
 {
 #if ZVP_FEAT_LUT
@@ -1044,7 +1101,13 @@ uint32_t zvp_input_process_key(zvp_input_state_t *st,
             st->lut_ruler_active = false;
             act |= ZVP_ACT_CLOSE_LUT_DRAWER;
         }
+        st->rec_is_down = false; /* 关机可能丢失松开事件，避免唤醒后误触发长按 */
         return act;
+    }
+
+    /* 已接管的 REC 按下必须连同松开一并吃掉，即使中途改回原厂功能 */
+    if (keycode == ZVP_KEY_MOVIE_REC && (st->rec_custom_enabled || st->rec_is_down)) {
+        return process_rec_key(st, is_press, now_ms);
     }
 
     /* 半按快门(S1)：仅关闭 C1 插件菜单，绝不关闭滤镜抽屉（否则滤镜选择会被误退出）。
@@ -1368,6 +1431,7 @@ uint32_t zvp_input_tick(zvp_input_state_t *st, uint64_t now_ms)
         return ZVP_ACT_NONE;
     }
     uint32_t act = ZVP_ACT_NONE;
+    rec_fire_hold_if_due(st, now_ms);
     if (st->c1_mode == ZVP_C1_MODE_LONG_PRESS &&
         st->c1_is_down && !st->c1_long_fired &&
         now_ms >= st->c1_press_ms &&

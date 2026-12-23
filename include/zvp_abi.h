@@ -131,12 +131,14 @@ typedef struct zvp_infra_input_event {
 #define ZVP_KEY_CUSTOM3              0x15010350u /* 已失效：ZV-E10 活跃 getFuncEvent 表无此键 */
 #define ZVP_KEY_CUSTOM4              0x150103A0u /* KEY_TACT_CUSTOM4 虚拟槽 0（ZV-E10 无物理 C4 键，活跃表命中） */
 #define ZVP_KEY_VSLOT_B              0x150103B0u /* 虚拟槽 1（镜头 Focus Hold 键 hw=0x0f000004，活跃表命中，仅双功能占用时按需启用） */
+#define ZVP_KEY_MOVIE_REC            0x150104C0u /* 机顶独立 REC (MOVIE) 物理键 (hw 0x01f0)：仅允许运行时拦截，严禁写其 Backup */
 #define ZVP_KEY_EXP_MODE             0x150104B0u /* KEY_TACT_EXPOSURE_MODE (0x7100) 模式切换（活跃表无此键） */
 
 /* 虚拟槽位存活实证（viewUnified2.so 0xc47258，206 项 × 0xfc 字节的 getFuncEvent 缓存表）：
  * 每项首字为 keycode|state，同一按键有 state 1/2/4 三条。
  *   ✅ 0x150103A0 (C4，机身无物理键) / 0x150103B0 (镜头 Focus Hold 键 hw=0x0f000004，按需作为槽 1)
- *   ⛔ 0x150104C0 (hw=0x01f0, 0x010709A7/0x01071CE7) 为机顶独立 MOVIE 录像物理键，严禁插件触碰或改写！
+ *   ⛔ 0x150104C0 (hw=0x01f0, 0x010709A7/0x01071CE7) 为机顶独立 MOVIE 录像物理键，严禁作虚拟槽或改写其 Backup！
+ *      （zvp_rec_button.c 的自定义 REC 键只在运行时拦截按键事件，零 Backup 读写）
  *   ❌ 0x15010120 (AEL) / 0x15010320 (C2) / 0x15010350 (C3) / 0x150102A0 (C1) / 0x150104B0
  * 写 Backup 只能激活表内槽位，表外的槽位按下永远没有事件 —— 这就是
  * 「放大对焦 / 曝光模式 / 虚拟 C2 / 虚拟 C3 全失效」的根因。 */

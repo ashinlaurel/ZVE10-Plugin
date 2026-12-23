@@ -469,6 +469,16 @@ typedef struct zvp_input_state {
     volatile int32_t  pose_step_delta;
     volatile uint32_t pose_param_adjust_seq;
     volatile uint32_t pose_shutter_s1_seq;
+
+    /* 机顶 REC 键自定义：运行时拦截 0x150104C0，松手/长按各递增一次计数，由 UI 主线程执行动作 */
+    bool rec_custom_enabled;
+    bool rec_is_down;
+    bool rec_long_fired;
+    bool rec_blocked;       /* 按下时处于菜单/回放/原厂界面：整次按键吞掉且不触发动作 */
+    uint64_t rec_press_ms;
+    uint64_t rec_release_ms;
+    volatile uint32_t rec_press_seq;
+    volatile uint32_t rec_hold_seq;
 } zvp_input_state_t;
 
 void zvp_input_init(zvp_input_state_t *st, uint32_t c1_keycode);
@@ -524,6 +534,10 @@ void zvp_input_set_pose_runtime_flags(zvp_input_state_t *st,
 void zvp_input_set_fn_long_mode(zvp_input_state_t *st, zvp_fn_long_mode_t mode);
 void zvp_input_set_fn_long_enabled(zvp_input_state_t *st, bool enable);
 void zvp_input_set_skip_sq_enabled(zvp_input_state_t *st, bool enable);
+void zvp_input_set_rec_custom_enabled(zvp_input_state_t *st, bool enable);
+/* createEvent 兜底：仅在物理 REC 键按住期间及松手后极短时间内认领 0x150104C0，
+ * 避免误拦快门录像或遥控器可能产生的同码事件。 */
+bool zvp_input_rec_owns_event(const zvp_input_state_t *st, uint32_t event, uint64_t now_ms);
 /* 机顶模式键跳过 S&Q（Issue #115 两阶段安全实现）：
  * 阶段 1：录像态 (cur_mode == 1) 按模式键时按原厂流程进入 S&Q 准备态并记录 armed；
  * 阶段 2：openNextShootingView 打开视图前，若 armed 仍在窗口内则改写类别为 0（拍照）、

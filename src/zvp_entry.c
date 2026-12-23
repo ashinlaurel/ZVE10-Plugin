@@ -3544,6 +3544,11 @@ static uint32_t dispatch_event_fast(const zvp_infra_input_event_t *ev, bool nati
 #endif
                 }
             }
+        } else if (keycode == ZVP_KEY_MOVIE_REC) {
+            if (g_rt.input.rec_custom_enabled && ev->w2 != 0u && !g_rt.input.rec_is_down) {
+                g_rt.input.playback_active = is_playback_open_fast();
+                g_rt.input.native_ui_open = is_native_ui_open_fast();
+            }
         } else if ((keycode == ZVP_KEY_DELETE && g_rt.input.safety_hotkey != 0u) ||
                    (keycode == ZVP_KEY_FN &&
                     (g_rt.input.safety_hotkey == 3u ||
@@ -3589,7 +3594,7 @@ static uint32_t dispatch_event_fast(const zvp_infra_input_event_t *ev, bool nati
             enqueue_keylog(last[index]);
         }
     } else if ((was_menu || g_rt.input.menu_visible || g_rt.input.lut_drawer_open ||
-                is_c1_key || is_fn_key || is_del_key ||
+                is_c1_key || is_fn_key || is_del_key || keycode == ZVP_KEY_MOVIE_REC ||
                 is_power_event_id(keycode)) &&
         keycode != 0u && !is_sensor_noise_event_id(keycode)) {
         enqueue_keylog((zvp_keylog_sample_t){.event = *ev, .consumed = consumed});
@@ -4245,6 +4250,18 @@ void *_ZN12InputService11createEventEmh(void *self, unsigned long ev_id, unsigne
         }
         if (mode_dial_lever_blocks(base_s, g_rt.input.zoom_w_func, g_rt.input.zoom_t_func)) {
             return NULL;
+        }
+        if (base_s == ZVP_KEY_MOVIE_REC && g_rt.input.rec_custom_enabled) {
+            bool owned = zvp_input_rec_owns_event(&g_rt.input, ev32_s, zvp_monotonic_ms());
+            static uint32_t s_rec_ev_logs = 0u;
+            if (s_rec_ev_logs < 16u) {
+                s_rec_ev_logs++;
+                zvp_logf("[recbtn] createEvent 0x%08x flag=%u blocked=%d",
+                         (unsigned)ev32_s, (unsigned)flag, owned ? 1 : 0);
+            }
+            if (owned) {
+                return NULL;
+            }
         }
         if (mode_dial_filter_create_event(ev32_s)) {
             return NULL;

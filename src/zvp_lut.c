@@ -3418,6 +3418,27 @@ uint32_t zvp_lut_favorite_count(const zvp_lut_ctx_t *ctx)
     return n;
 }
 
+uint32_t zvp_lut_adjacent_favorite(const zvp_lut_ctx_t *ctx, int delta)
+{
+    if (!ctx || !ctx->initialized || delta == 0) {
+        return 0u;
+    }
+    uint32_t n = ctx->num_slots < ZVP_LUT_NUM_SLOTS ? ctx->num_slots : ZVP_LUT_NUM_SLOTS;
+    if (n < 2u) {
+        return 0u;
+    }
+    uint32_t cur = ctx->active_sel < n ? ctx->active_sel : 0u;
+    uint32_t step = delta > 0 ? 1u : n - 1u;
+    /* 槽 0（关闭滤镜）的 favorite 恒为 false；转满一圈后仍可命中唯一的当前收藏 */
+    for (uint32_t i = 0u; i < n; i++) {
+        cur = (cur + step) % n;
+        if (cur != 0u && ctx->favorite[cur]) {
+            return cur;
+        }
+    }
+    return 0u;
+}
+
 int zvp_lut_toggle_favorite(zvp_lut_ctx_t *ctx, uint32_t slot, bool *out_fav)
 {
     if (!ctx || !ctx->initialized || !ctx->bundle_ready) {
