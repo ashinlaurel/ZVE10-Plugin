@@ -339,6 +339,8 @@ bool zvp_lut_is_favorite(const zvp_lut_ctx_t *ctx, uint32_t slot);
 uint32_t zvp_lut_favorite_count(const zvp_lut_ctx_t *ctx);
 /* 从当前滤镜按抽屉收藏页同序循环到下一个 (delta>0) / 上一个收藏槽位；无收藏返回 0 */
 uint32_t zvp_lut_adjacent_favorite(const zvp_lut_ctx_t *ctx, int delta);
+/* 从当前滤镜走 |delta| 步：有收藏时只走收藏，否则走全部滤镜（不停在“关闭”）；无滤镜返回 0 */
+uint32_t zvp_lut_step_target(const zvp_lut_ctx_t *ctx, int delta);
 int  zvp_lut_toggle_favorite(zvp_lut_ctx_t *ctx, uint32_t slot, bool *out_fav);
 int  zvp_lut_begin_fine_tune(zvp_lut_ctx_t *ctx, uint32_t sel);
 int  zvp_lut_get_param_bounds(const zvp_lut_ctx_t *ctx,

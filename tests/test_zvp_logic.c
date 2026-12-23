@@ -3825,7 +3825,7 @@ static void test_zoom_lever_remap(void)
     assert(!zvp_input_is_zoom_keycode(ZVP_KEY_ISO));
 
     /* 验证全部 28 个配置项的标签与目标键码表有效性（虚拟模式拨盘、姿势引导与手动 AWB 锁定不占原厂键槽） */
-    assert(ZVP_ZOOM_FUNC_COUNT == 28);
+    assert(ZVP_ZOOM_FUNC_COUNT == 30);
     for (uint32_t f = 0u; f < ZVP_ZOOM_FUNC_COUNT; f++) {
         const char *zh = zvp_zoom_func_label((zvp_zoom_func_t)f, ZVP_LABEL_ZH);
         const char *en = zvp_zoom_func_label((zvp_zoom_func_t)f, ZVP_LABEL_EN);
@@ -3837,7 +3837,8 @@ static void test_zoom_lever_remap(void)
             f == ZVP_ZOOM_FUNC_STOCK || f == ZVP_ZOOM_FUNC_DISABLE ||
             f == ZVP_ZOOM_FUNC_SAFETY_SHUTTER || f == ZVP_ZOOM_FUNC_LUT_DRAWER ||
             f == ZVP_ZOOM_FUNC_MODE_DIAL || f == ZVP_ZOOM_FUNC_POSE_GUIDE ||
-            f == ZVP_ZOOM_FUNC_AWB_LOCK) {
+            f == ZVP_ZOOM_FUNC_AWB_LOCK ||
+            f == ZVP_ZOOM_FUNC_FILTER_PREV || f == ZVP_ZOOM_FUNC_FILTER_NEXT) {
             assert(kc == 0u);
         } else {
             assert((kc & 0xFFFF0000u) == 0x15010000u);
@@ -11863,6 +11864,42 @@ static void test_rec_button(void)
     lut.favorite[5] = false;
     lut.active_sel = 2u;
     assert(zvp_lut_adjacent_favorite(&lut, 1) == 2u);
+    /* 拨杆步进：有收藏只走收藏；无收藏走全部并跳过“关闭” */
+    lut.favorite[4] = true;
+    assert(zvp_lut_step_target(&lut, 1) == 4u && zvp_lut_step_target(&lut, 2) == 2u);
+    lut.favorite[2] = lut.favorite[4] = false;
+    assert(zvp_lut_step_target(&lut, 1) == 3u && zvp_lut_step_target(&lut, -1) == 1u);
+    assert(zvp_lut_step_target(&lut, -2) == 5u && zvp_lut_step_target(&lut, 4) == 1u);
+    lut.num_slots = 1u;
+    assert(zvp_lut_step_target(&lut, 1) == 0u);
+#endif
+#if ZVP_FEAT_LUT && ZVP_FEAT_ZOOM_LEVER
+    /* 4. W=上一个 / T=下一个：每次按下一步，连发与伴生包不重复；回放放行，菜单与原厂界面不切换 */
+    zvp_input_init(&st, ZVP_KEY_C1_DEFAULT);
+    zvp_input_set_zoom_map(&st, ZVP_ZOOM_FUNC_FILTER_PREV, ZVP_ZOOM_FUNC_FILTER_NEXT);
+    assert(zvp_zoom_func_selectable(ZVP_ZOOM_FUNC_FILTER_PREV) && zvp_zoom_func_selectable(ZVP_ZOOM_FUNC_FILTER_NEXT));
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_T, true, 100u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_T_AUX, true, 102u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_T, true, 150u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_T, false, 200u) == ZVP_ACT_CONSUME_SYS);
+    assert(st.filter_step_delta == 1);
+    for (int i = 0; i < 3; ++i) {
+        (void)zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, true, 300u);
+        assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, false, 350u) == ZVP_ACT_CONSUME_SYS);
+    }
+    assert(st.filter_step_delta == -2);
+    st.native_ui_open = true;
+    (void)zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, true, 400u);
+    (void)zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, false, 450u);
+    st.native_ui_open = false;
+    st.menu_visible = true;
+    (void)zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, true, 500u);
+    (void)zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, false, 550u);
+    st.menu_visible = false;
+    st.playback_active = true;
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, true, 600u) == ZVP_ACT_NONE);
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_W, false, 650u) == ZVP_ACT_NONE);
+    assert(st.filter_step_delta == -2);
 #endif
     printf("  [OK] test_rec_button\n");
 }

@@ -86,7 +86,8 @@ static bool zoom_func_visible(zvp_zoom_func_t func)
     }
 #endif
 #if !ZVP_FEAT_LUT
-    if (func == ZVP_ZOOM_FUNC_LUT_DRAWER) {
+    if (func == ZVP_ZOOM_FUNC_LUT_DRAWER ||
+        func == ZVP_ZOOM_FUNC_FILTER_PREV || func == ZVP_ZOOM_FUNC_FILTER_NEXT) {
         return false;
     }
 #endif
@@ -758,6 +759,9 @@ static void control_build(zvp_ui_t *ui, lv_obj_t *page)
 
     static const zvp_zoom_func_t k_pk_display_order[] = {
         ZVP_ZOOM_FUNC_STOCK,
+        ZVP_ZOOM_FUNC_LUT_DRAWER,
+        ZVP_ZOOM_FUNC_FILTER_PREV,
+        ZVP_ZOOM_FUNC_FILTER_NEXT,
         ZVP_ZOOM_FUNC_EXP_FOCUS,
         ZVP_ZOOM_FUNC_WB,
         ZVP_ZOOM_FUNC_AEL,
@@ -768,7 +772,6 @@ static void control_build(zvp_ui_t *ui, lv_obj_t *page)
         ZVP_ZOOM_FUNC_MODE_DIAL, /* 替换原曝光模式P·A·S·M位置 */
         ZVP_ZOOM_FUNC_DISABLE,
         ZVP_ZOOM_FUNC_SAFETY_SHUTTER,
-        ZVP_ZOOM_FUNC_LUT_DRAWER,
         ZVP_ZOOM_FUNC_POSE_GUIDE,
         ZVP_ZOOM_FUNC_ISO,
         ZVP_ZOOM_FUNC_EXP_COMP,

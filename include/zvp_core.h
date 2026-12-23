@@ -308,7 +308,9 @@ typedef enum zvp_zoom_func {
     ZVP_ZOOM_FUNC_MODE_DIAL      = 25, /* 虚拟模式拨盘（可单独绑定 W / T 或两端同时占用，不占原厂键槽） */
     ZVP_ZOOM_FUNC_POSE_GUIDE     = 26, /* 姿势线稿引导开关/切下一张（纯插件动作，不占原厂键槽） */
     ZVP_ZOOM_FUNC_AWB_LOCK       = 27, /* 手动 AWB 锁定开关（纯插件动作，不占原厂键槽） */
-    ZVP_ZOOM_FUNC_COUNT          = 28
+    ZVP_ZOOM_FUNC_FILTER_PREV    = 28, /* 上一个滤镜（有收藏时只在收藏内循环；纯插件动作） */
+    ZVP_ZOOM_FUNC_FILTER_NEXT    = 29, /* 下一个滤镜 */
+    ZVP_ZOOM_FUNC_COUNT          = 30
 } zvp_zoom_func_t;
 
 /* 存活虚拟槽位数量：槽 0 = C4 (0x150103A0，机身无物理键)，
@@ -479,6 +481,9 @@ typedef struct zvp_input_state {
     uint64_t rec_release_ms;
     volatile uint32_t rec_press_seq;
     volatile uint32_t rec_hold_seq;
+
+    /* 变焦拨杆切换滤镜的待处理步数（负=上一个），由 UI 主线程取走 */
+    volatile int32_t filter_step_delta;
 } zvp_input_state_t;
 
 void zvp_input_init(zvp_input_state_t *st, uint32_t c1_keycode);

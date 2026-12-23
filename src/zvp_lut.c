@@ -3418,25 +3418,46 @@ uint32_t zvp_lut_favorite_count(const zvp_lut_ctx_t *ctx)
     return n;
 }
 
+static uint32_t lut_adjacent_slot(const zvp_lut_ctx_t *ctx, uint32_t from, int dir, bool fav_only)
+{
+    uint32_t n = ctx->num_slots < ZVP_LUT_NUM_SLOTS ? ctx->num_slots : ZVP_LUT_NUM_SLOTS;
+    if (n < 2u) {
+        return 0u;
+    }
+    uint32_t cur = from < n ? from : 0u;
+    uint32_t step = dir > 0 ? 1u : n - 1u;
+    /* 跳过槽 0（关闭滤镜）；转满一圈后仍可命中唯一的当前收藏 */
+    for (uint32_t i = 0u; i < n; i++) {
+        cur = (cur + step) % n;
+        if (cur != 0u && (!fav_only || ctx->favorite[cur])) {
+            return cur;
+        }
+    }
+    return 0u;
+}
+
 uint32_t zvp_lut_adjacent_favorite(const zvp_lut_ctx_t *ctx, int delta)
 {
     if (!ctx || !ctx->initialized || delta == 0) {
         return 0u;
     }
-    uint32_t n = ctx->num_slots < ZVP_LUT_NUM_SLOTS ? ctx->num_slots : ZVP_LUT_NUM_SLOTS;
-    if (n < 2u) {
+    return lut_adjacent_slot(ctx, ctx->active_sel, delta, true);
+}
+
+uint32_t zvp_lut_step_target(const zvp_lut_ctx_t *ctx, int delta)
+{
+    if (!ctx || !ctx->initialized || delta == 0) {
         return 0u;
     }
-    uint32_t cur = ctx->active_sel < n ? ctx->active_sel : 0u;
-    uint32_t step = delta > 0 ? 1u : n - 1u;
-    /* 槽 0（关闭滤镜）的 favorite 恒为 false；转满一圈后仍可命中唯一的当前收藏 */
-    for (uint32_t i = 0u; i < n; i++) {
-        cur = (cur + step) % n;
-        if (cur != 0u && ctx->favorite[cur]) {
-            return cur;
+    const bool fav_only = zvp_lut_favorite_count(ctx) > 0u;
+    uint32_t sel = ctx->active_sel;
+    for (int left = delta > 0 ? delta : -delta; left > 0; left--) {
+        sel = lut_adjacent_slot(ctx, sel, delta, fav_only);
+        if (sel == 0u) {
+            break;
         }
     }
-    return 0u;
+    return sel;
 }
 
 int zvp_lut_toggle_favorite(zvp_lut_ctx_t *ctx, uint32_t slot, bool *out_fav)

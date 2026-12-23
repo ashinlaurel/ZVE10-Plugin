@@ -3535,7 +3535,8 @@ static uint32_t dispatch_event_fast(const zvp_infra_input_event_t *ev, bool nati
 #endif
             if (pose_want_lever || zf != ZVP_ZOOM_FUNC_STOCK) {
                 g_rt.input.playback_active = is_playback_open_fast();
-                if (pose_want_lever || zf == ZVP_ZOOM_FUNC_LUT_DRAWER) {
+                if (pose_want_lever || zf == ZVP_ZOOM_FUNC_LUT_DRAWER ||
+                    zf == ZVP_ZOOM_FUNC_FILTER_PREV || zf == ZVP_ZOOM_FUNC_FILTER_NEXT) {
                     g_rt.input.native_ui_open = is_native_ui_open_fast();
 #if ZVP_FEAT_PALETTE
                     g_rt.input.palette_active = g_rt.palette.enabled;

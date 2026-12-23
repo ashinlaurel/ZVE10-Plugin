@@ -211,6 +211,16 @@ static const zvp_zoom_func_meta_t k_zoom_func_table[ZVP_ZOOM_FUNC_COUNT] = {
         "AWB锁定", "AWB Lock", "Khóa AWB",
         "AWBロック", "ล็อก AWB", "Kunci AWB"
     },
+    [ZVP_ZOOM_FUNC_FILTER_PREV] = {
+        0u, ZVP_ZOOM_SLOT_NONE, 0u, 0u,
+        "上一个滤镜", "Previous Filter", "Bộ lọc trước",
+        "前のフィルタ", "ฟิลเตอร์ก่อนหน้า", "Filter Sebelumnya"
+    },
+    [ZVP_ZOOM_FUNC_FILTER_NEXT] = {
+        0u, ZVP_ZOOM_SLOT_NONE, 0u, 0u,
+        "下一个滤镜", "Next Filter", "Bộ lọc kế",
+        "次のフィルタ", "ฟิลเตอร์ถัดไป", "Filter Berikutnya"
+    },
 };
 
 static bool zoom_func_needs_virtual_slot(zvp_zoom_func_t func)
@@ -325,7 +335,8 @@ bool zvp_zoom_func_selectable(zvp_zoom_func_t func)
            func == ZVP_ZOOM_FUNC_LUT_DRAWER ||
            func == ZVP_ZOOM_FUNC_MODE_DIAL ||
            func == ZVP_ZOOM_FUNC_POSE_GUIDE ||
-           func == ZVP_ZOOM_FUNC_AWB_LOCK;
+           func == ZVP_ZOOM_FUNC_AWB_LOCK ||
+           func == ZVP_ZOOM_FUNC_FILTER_PREV || func == ZVP_ZOOM_FUNC_FILTER_NEXT;
 }
 
 zvp_zoom_func_t zvp_zoom_migrate_v5_func(uint8_t old_v5)
@@ -859,7 +870,8 @@ static bool zoom_func_is_enabled(zvp_zoom_func_t func)
     }
 #endif
 #if !ZVP_FEAT_LUT
-    if (func == ZVP_ZOOM_FUNC_LUT_DRAWER) {
+    if (func == ZVP_ZOOM_FUNC_LUT_DRAWER ||
+        func == ZVP_ZOOM_FUNC_FILTER_PREV || func == ZVP_ZOOM_FUNC_FILTER_NEXT) {
         return false;
     }
 #endif
@@ -930,6 +942,13 @@ static uint32_t process_zoom_lever_key(zvp_input_state_t *st,
             if (func == ZVP_ZOOM_FUNC_POSE_GUIDE) {
                 return ZVP_ACT_CYCLE_POSE_GUIDE | ZVP_ACT_CONSUME_SYS;
             }
+            if (func == ZVP_ZOOM_FUNC_FILTER_PREV || func == ZVP_ZOOM_FUNC_FILTER_NEXT) {
+                if (!st->native_ui_open && !st->mode_dial_visible && !st->mode_dial_applying) {
+                    __atomic_add_fetch(&st->filter_step_delta,
+                                       func == ZVP_ZOOM_FUNC_FILTER_NEXT ? 1 : -1, __ATOMIC_RELEASE);
+                }
+                return ZVP_ACT_CONSUME_SYS;
+            }
             if (func == ZVP_ZOOM_FUNC_AWB_LOCK) {
                 __atomic_add_fetch(&st->awb_lock_toggle_seq, 1u, __ATOMIC_RELEASE);
                 return ZVP_ACT_CONSUME_SYS;
@@ -943,7 +962,8 @@ static uint32_t process_zoom_lever_key(zvp_input_state_t *st,
         if (func == ZVP_ZOOM_FUNC_SAFETY_SHUTTER ||
             func == ZVP_ZOOM_FUNC_LUT_DRAWER ||
             func == ZVP_ZOOM_FUNC_POSE_GUIDE ||
-            func == ZVP_ZOOM_FUNC_AWB_LOCK) {
+            func == ZVP_ZOOM_FUNC_AWB_LOCK ||
+            func == ZVP_ZOOM_FUNC_FILTER_PREV || func == ZVP_ZOOM_FUNC_FILTER_NEXT) {
             return ZVP_ACT_CONSUME_SYS;
         }
         return remap_act | ZVP_ACT_CONSUME_SYS;
