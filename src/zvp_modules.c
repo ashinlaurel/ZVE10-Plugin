@@ -955,6 +955,8 @@ static int mod_lut_boot_activate(zvp_runtime_t *rt)
     return lut_boot_rc;
 }
 
+#define ZVP_LUT_BROWSE_LABEL_MS 2000u
+
 /* 变焦拨杆切换滤镜：录像中不切换，避免误触改变正在录制的画面 */
 static void lut_apply_lever_steps(zvp_runtime_t *rt)
 {
@@ -968,9 +970,22 @@ static void lut_apply_lever_steps(zvp_runtime_t *rt)
         return;
     }
 #endif
-    uint32_t sel = zvp_lut_step_target(&rt->lut, (int)steps);
-    if (sel != 0u && sel != rt->lut.active_sel) {
+    uint32_t sel;
+    if (rt->lut.active_sel == 0u) {
+        /* 滤镜关闭时先回到上次使用的滤镜，再继续在其分类内切换 */
+        uint32_t last = rt->lut_last_nonzero_sel;
+        sel = (last > 0u && last < rt->lut.num_slots) ? last : zvp_lut_step_target(&rt->lut, (int)steps);
+    } else {
+        sel = zvp_lut_step_target(&rt->lut, (int)steps);
+    }
+    if (sel == 0u) {
+        return;
+    }
+    rt->lut_browse_until_ms = zvp_monotonic_ms() + ZVP_LUT_BROWSE_LABEL_MS;
+    if (sel != rt->lut.active_sel) {
         zvp_ui_lut_trigger_preview_slot(rt, sel, false, "zoom_lever");
+    } else {
+        zvp_ui_sync_overlay(&rt->ui);
     }
 }
 
@@ -981,6 +996,12 @@ static bool mod_lut_tick(zvp_runtime_t *rt, uint64_t now_ms,
     /* 唤醒静默窗口：窗口内暂缓 viewUnified2 原生预览调用（胶片包围早退前设置，避免残留） */
     rt->lut.preview_hold = (now_ms < rt->wake_quiet_until_ms);
     lut_apply_lever_steps(rt);
+    if (rt->lut_browse_until_ms != 0u && now_ms >= rt->lut_browse_until_ms) {
+        rt->lut_browse_until_ms = 0u;
+        if (out_need_overlay_sync) {
+            *out_need_overlay_sync = true;
+        }
+    }
 #if ZVP_FEAT_FILM_BRACKET
     /* 胶片包围临时切槽期间：SHM 与硬件参数由包围状态机接管，
      * 跳过看门狗自愈与调色盘同步，防止用 active_sel 的包覆盖当前临时槽位 */

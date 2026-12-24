@@ -11864,12 +11864,40 @@ static void test_rec_button(void)
     lut.favorite[5] = false;
     lut.active_sel = 2u;
     assert(zvp_lut_adjacent_favorite(&lut, 1) == 2u);
-    /* 拨杆步进：有收藏只走收藏；无收藏走全部并跳过“关闭” */
+    /* 拨杆步进：选自收藏页时只走收藏；否则只在当前分类内循环，与抽屉同序 */
+    {
+        static const char *const k_ids[] = { "", "sony-a", "fuji-a", "fuji-b", "ricoh-a", "fuji-c" };
+        for (uint32_t s = 1u; s < 6u; s++) snprintf(lut.look_ids[s], sizeof(lut.look_ids[s]), "%s", k_ids[s]);
+    }
+    uint32_t pos = 0u, cnt = 0u;
     lut.favorite[4] = true;
-    assert(zvp_lut_step_target(&lut, 1) == 4u && zvp_lut_step_target(&lut, 2) == 2u);
-    lut.favorite[2] = lut.favorite[4] = false;
-    assert(zvp_lut_step_target(&lut, 1) == 3u && zvp_lut_step_target(&lut, -1) == 1u);
-    assert(zvp_lut_step_target(&lut, -2) == 5u && zvp_lut_step_target(&lut, 4) == 1u);
+    /* 有收藏但不是从收藏页选的：仍留在 Fuji (2,3,5)，跨过夹在中间的 Ricoh */
+    assert(zvp_lut_step_target(&lut, 1) == 3u && zvp_lut_step_target(&lut, 2) == 5u);
+    assert(zvp_lut_step_target(&lut, 3) == 2u && zvp_lut_step_target(&lut, -1) == 5u);
+    assert(zvp_lut_browse_category(&lut) == ZVP_LUT_CAT_FUJI);
+    lut.active_sel = 5u;
+    assert(zvp_lut_step_target(&lut, 1) == 2u && zvp_lut_step_target(&lut, -1) == 3u);
+    assert(zvp_lut_browse_position(&lut, &pos, &cnt) && pos == 3u && cnt == 3u);
+    lut.active_sel = 4u; /* 分类内只有一个 */
+    assert(zvp_lut_step_target(&lut, 1) == 4u && zvp_lut_step_target(&lut, -1) == 4u);
+    lut.browse_fav = true;
+    assert(zvp_lut_browse_category(&lut) == ZVP_LUT_CAT_FAV);
+    assert(zvp_lut_step_target(&lut, 1) == 2u && zvp_lut_step_target(&lut, 2) == 4u);
+    assert(zvp_lut_browse_position(&lut, &pos, &cnt) && pos == 2u && cnt == 2u);
+    lut.favorite[4] = false; /* 取消收藏后回到分类 */
+    assert(zvp_lut_browse_category(&lut) == ZVP_LUT_CAT_RICOH);
+    lut.favorite[2] = lut.browse_fav = false;
+    lut.active_sel = 0u;
+    assert(!zvp_lut_browse_position(&lut, &pos, &cnt));
+    {
+        char nm[ZVP_LUT_NAME_BYTES];
+        zvp_lut_full_display_name("fuji-cc", "ClassicChrome", nm, sizeof(nm));
+        assert(strcmp(nm, "Classic Chrome") == 0);
+        zvp_lut_full_display_name("my-look", "My_Look", nm, sizeof(nm));
+        assert(strcmp(nm, "My Look") == 0);
+        zvp_lut_full_display_name("fuji-cc", "", nm, 8u);
+        assert(strcmp(nm, "Classic") == 0);
+    }
     lut.num_slots = 1u;
     assert(zvp_lut_step_target(&lut, 1) == 0u);
 #endif
@@ -12151,6 +12179,48 @@ int main(void)
         assert(zvp_share_parse_range("bytes=0-99", 1000u, &rs, &re) && rs == 0u && re == 99u);
         assert(zvp_share_parse_range("bytes=500-", 1000u, &rs, &re) && rs == 500u && re == 999u);
         assert(!zvp_share_parse_range("bytes=1200-1500", 1000u, &rs, &re));
+        {
+            const uint8_t *digits = (const uint8_t *)"123456789";
+            assert(zvp_share_crc32_update(0u, digits, 9u) == 0xCBF43926u);
+            assert(zvp_share_crc32_update(zvp_share_crc32_update(0u, digits, 5u), digits + 5, 4u) == 0xCBF43926u);
+            assert(zvp_share_zip_packed_size(0u) == 5u && zvp_share_zip_packed_size(32768u) == 32773u);
+            assert(zvp_share_zip_packed_size(32769u) == 32779u);
+            zvp_zip_entry_t ze = { .name = "A.JPG", .size = 9u, .crc = 0xCBF43926u, .offset = 0x01020304u };
+            uint8_t zb[64];
+            assert(zvp_share_zip_local(&ze, zb, 34u) == 0u && zvp_share_zip_local(&ze, zb, sizeof(zb)) == 35u);
+            assert(memcmp(zb, "PK\3\4", 4u) == 0 && zb[26] == 5u && memcmp(zb + 30, "A.JPG", 5u) == 0);
+            assert(zvp_share_zip_central(&ze, zb, sizeof(zb)) == 51u && zb[42] == 4u && zb[45] == 1u);
+            assert(zb[20] == 14u && zb[24] == 9u && memcmp(zb + 46, "A.JPG", 5u) == 0);
+        }
+        {
+            /* SOI + APP2/MPF at 2 (TIFF base = 10): IFD at 8, entry table at 26, three images. */
+            uint8_t j[96] = { 0xFF, 0xD8, 0xFF, 0xE2, 0x00, 0x50, 'M', 'P', 'F', 0,
+                              'I', 'I', 42, 0, 8, 0, 0, 0,
+                              1, 0, 0x02, 0xB0, 7, 0, 48, 0, 0, 0, 26, 0, 0, 0 };
+            uint8_t *e1p = j + 10 + 26 + 16, *e2p = e1p + 16;
+            e1p[5] = 0x10; e1p[9] = 0x20;                 /* 4096 bytes at 10 + 8192 */
+            e2p[6] = 0x05; e2p[10] = 0x01;                /* 327680 bytes at 10 + 65536 */
+            uint32_t po = 0u, pl = 0u;
+            assert(zvp_share_extract_preview_range(j, sizeof(j), ZVP_MEDIA_JPG, 1000000u, 2097152u, &po, &pl));
+            assert(po == 65546u && pl == 327680u);
+            /* Too large for the cap, or past the end of the file: use the smaller image. */
+            assert(zvp_share_extract_preview_range(j, sizeof(j), ZVP_MEDIA_JPG, 1000000u, 65536u, &po, &pl));
+            assert(po == 8202u && pl == 4096u);
+            assert(zvp_share_extract_preview_range(j, sizeof(j), ZVP_MEDIA_JPG, 100000u, 2097152u, &po, &pl) && pl == 4096u);
+            assert(!zvp_share_extract_preview_range(j, sizeof(j), ZVP_MEDIA_JPG, 5000u, 2097152u, &po, &pl));
+            for (size_t cut = 0u; cut < 84u; ++cut) {
+                assert(!zvp_share_extract_preview_range(j, cut, ZVP_MEDIA_JPG, 1000000u, 2097152u, &po, &pl));
+            }
+            /* ARW: IFD0 preview, not the IFD1 thumbnail. */
+            uint8_t a[80] = { 'I', 'I', 42, 0, 8, 0, 0, 0,
+                              2, 0, 0x01, 0x02, 4, 0, 1, 0, 0, 0, 0x00, 0x10, 0, 0,
+                              0x02, 0x02, 4, 0, 1, 0, 0, 0, 0x00, 0x00, 1, 0, 38, 0, 0, 0,
+                              2, 0, 0x01, 0x02, 4, 0, 1, 0, 0, 0, 0x00, 0x08, 0, 0,
+                              0x02, 0x02, 4, 0, 1, 0, 0, 0, 0x00, 0x04, 0, 0, 0, 0, 0, 0 };
+            assert(zvp_share_extract_preview_range(a, sizeof(a), ZVP_MEDIA_ARW, 1000000u, 2097152u, &po, &pl));
+            assert(po == 4096u && pl == 65536u);
+            assert(zvp_share_extract_thumb_range(a, sizeof(a), ZVP_MEDIA_ARW, &po, &pl) && po == 2048u && pl == 1024u);
+        }
 
         /* ETag 确定性指纹 */
         char e1[40], e2[40], e3[40];

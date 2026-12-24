@@ -292,18 +292,6 @@ typedef enum {
     ZVP_PAGE_COUNT
 } zvp_ui_page_t;
 
-typedef enum {
-    ZVP_LUT_CAT_FAV = 0,
-    ZVP_LUT_CAT_SONY = 1,
-    ZVP_LUT_CAT_FUJI = 2,
-    ZVP_LUT_CAT_RICOH = 3,
-    ZVP_LUT_CAT_LUMIX = 4,
-    ZVP_LUT_CAT_HASSEL_LEICA = 5,
-    ZVP_LUT_CAT_CINEMA = 6,
-    ZVP_LUT_CAT_OTHER = 7,
-    ZVP_LUT_CAT_COUNT = 8
-} zvp_lut_cat_e;
-
 typedef struct zvp_ui {
     bool built;
     zvp_ui_page_t active_page;
@@ -508,6 +496,7 @@ typedef struct zvp_runtime {
 #if ZVP_FEAT_LUT
     zvp_lut_ctx_t lut;
     uint32_t lut_last_nonzero_sel;
+    uint64_t lut_browse_until_ms; /* 拨杆切换后短暂显示“分类 · 全名 序号”，0=不显示 */
     uint64_t lut_cfg_dirty_ms;
     bool     lut_resume_pending;
     volatile bool lut_rearm_pending;

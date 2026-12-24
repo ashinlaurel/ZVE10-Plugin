@@ -352,6 +352,7 @@ void zvp_ui_overlay_status_build(zvp_ui_t *ui, lv_obj_t *scr);
 void zvp_ui_overlay_status_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt);
 void zvp_ui_overlay_status_sync(zvp_ui_t *ui, bool show, const zvp_runtime_t *rt);
 #if ZVP_FEAT_LUT
+const char *zvp_ui_lut_category_label(uint8_t cat);
 void zvp_ui_overlay_lut_badge_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt);
 void zvp_ui_overlay_lut_badge_sync(zvp_ui_t *ui, bool show, const zvp_runtime_t *rt);
 #endif

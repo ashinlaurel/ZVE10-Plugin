@@ -23,7 +23,7 @@
 /* 左下角当前滤镜名浮窗：紧贴原厂底部拍照参数栏（y=428..479）上沿 */
 #define ZVP_OV_LUT_X      12
 #define ZVP_OV_LUT_Y      398
-#define ZVP_OV_LUT_W      200
+#define ZVP_OV_LUT_W      460
 #define ZVP_OV_LUT_H      30
 #define ZVP_OV_LUT_TEXT_X 1
 #endif
@@ -348,6 +348,18 @@ void zvp_ui_overlay_lut_badge_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
                                                         rt->lut.look_names[sel]);
     if (!name || !name[0]) {
         name = rt->lut.look_names[sel];
+    }
+    /* 拨杆切换后短暂显示“分类 · 全名  序号/总数”，随后恢复缩写 */
+    char browse[128];
+    uint32_t pos = 0u;
+    uint32_t count = 0u;
+    if (rt->lut_browse_until_ms != 0u && zvp_lut_browse_position(&rt->lut, &pos, &count)) {
+        char full[ZVP_LUT_NAME_BYTES];
+        zvp_lut_full_display_name(rt->lut.look_ids[sel], rt->lut.look_names[sel], full, sizeof(full));
+        snprintf(browse, sizeof(browse), "%s · %s  %u/%u",
+                 zvp_ui_lut_category_label(zvp_lut_browse_category(&rt->lut)), full,
+                 (unsigned)pos, (unsigned)count);
+        name = browse;
     }
     ov_set_text(&s_ov.lut_it, name ? name : "");
     ov_set_color(&s_ov.lut_it, ZVP_COLOR_WHITE);

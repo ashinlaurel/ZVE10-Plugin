@@ -26,6 +26,9 @@ typedef struct zvp_lut_drawer_ctx {
     lv_obj_t *btn_top_sd;
     lv_obj_t *ind_top_sd;
 
+    /* 右上角当前滤镜全名（左侧列表用缩写） */
+    lv_obj_t *lbl_full_name;
+
     /* 左侧无框滤镜栏 (0, 48, 108, 380) = 列表(107x330) + 左底 [⊘ 原厂](107x50) */
     lv_obj_t *left_panel;
     lv_obj_t *list;
@@ -108,33 +111,19 @@ typedef struct zvp_lut_drawer_ctx {
 
 static zvp_lut_drawer_ctx_t s_drw;
 
-static uint8_t lut_slot_category(const zvp_lut_ctx_t *lut, uint32_t slot)
+const char *zvp_ui_lut_category_label(uint8_t cat)
 {
-    if (!lut || slot == 0u || slot >= lut->num_slots) {
-        return ZVP_LUT_CAT_SONY;
-    }
-    const char *id = lut->look_ids[slot];
-    if (strncmp(id, "fuji-", 5) == 0) {
-        return ZVP_LUT_CAT_FUJI;
-    }
-    if (strncmp(id, "ricoh-", 6) == 0) {
-        return ZVP_LUT_CAT_RICOH;
-    }
-    if (strncmp(id, "g9m2-", 5) == 0 || strncmp(id, "lumix-", 6) == 0 || strncmp(id, "pana-", 5) == 0) {
-        return ZVP_LUT_CAT_LUMIX;
-    }
-    if (strncmp(id, "hassel", 6) == 0 || strncmp(id, "hn-", 3) == 0 || strncmp(id, "leica-", 6) == 0) {
-        return ZVP_LUT_CAT_HASSEL_LEICA;
-    }
-    if (strncmp(id, "arri-", 5) == 0 || strncmp(id, "slog3-", 6) == 0 ||
-        strncmp(id, "red-", 4) == 0 || strncmp(id, "cineon-", 7) == 0 ||
-        strncmp(id, "kodak-", 6) == 0) {
-        return ZVP_LUT_CAT_CINEMA;
-    }
-    if (strncmp(id, "zve10m2-", 8) == 0 || strncmp(id, "zv1m2-", 6) == 0 || strncmp(id, "sony-", 5) == 0) {
-        return ZVP_LUT_CAT_SONY;
-    }
-    return ZVP_LUT_CAT_OTHER;
+    static const char *const k_names[ZVP_LUT_CAT_COUNT] = {
+        ZVP_TR("收藏", "Fav", "Lưu", "お気に入り", "โปรด", "Fav"),
+        ZVP_TR("索尼", "Sony", "Sony", "Sony", "Sony", "Sony"),
+        ZVP_TR("富士", "Fuji", "Fuji", "Fuji", "Fuji", "Fuji"),
+        ZVP_TR("理光", "Ricoh", "Ricoh", "Ricoh", "Ricoh", "Ricoh"),
+        ZVP_TR("松下", "Lumix", "Lumix", "Lumix", "Lumix", "Lumix"),
+        ZVP_TR("哈徕", "Hs/Lc", "Hs/Lc", "Hs/Lc", "Hs/Lc", "Hs/Lc"),
+        ZVP_TR("电影", "Cine", "Phim", "シネ", "หนัง", "Cine"),
+        ZVP_TR("其他", "Other", "Khác", "他", "อื่น", "Lain"),
+    };
+    return k_names[cat < ZVP_LUT_CAT_COUNT ? cat : ZVP_LUT_CAT_OTHER];
 }
 
 static void rebuild_visible_rows(const zvp_lut_ctx_t *lut)
@@ -160,7 +149,7 @@ static void rebuild_visible_rows(const zvp_lut_ctx_t *lut)
         return;
     }
     for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_NUM_SLOTS; s++) {
-        if (lut_slot_category(lut, s) == s_drw.cat) {
+        if (zvp_lut_slot_category(lut, s) == s_drw.cat) {
             s_drw.row_slots[cnt++] = (uint8_t)s;
         }
     }
@@ -459,6 +448,9 @@ void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel, bool flush
 #endif
     if (rc == 0 && sel > 0u) {
         rt->lut_last_nonzero_sel = sel;
+        if (rt->input.lut_drawer_open) {
+            rt->lut.browse_fav = !s_drw.sd_mode && s_drw.cat == ZVP_LUT_CAT_FAV;
+        }
     }
     rt->lut_cfg_dirty_ms = (rc == 0 && !flush_now) ? zvp_monotonic_ms() : 0u;
     zvp_logf("[lut] ui preview slot=%u (%s) rc=%d hook=%d view=%d flush=%d src=%s",
@@ -552,7 +544,7 @@ static void activate_sd_row(zvp_runtime_t *rt, uint32_t row_idx, const char *src
     if (rc == 0) {
         s_drw.sd_mode = false;
         if (rt->lut.active_sel > 0u) {
-            s_drw.cat = lut_slot_category(&rt->lut, rt->lut.active_sel);
+            s_drw.cat = zvp_lut_slot_category(&rt->lut, rt->lut.active_sel);
             if (s_drw.cat >= 1u) s_drw.last_brand_cat = s_drw.cat;
         }
         zvp_ui_overlay_lut_drawer_on_open(&rt->ui, rt);
@@ -737,6 +729,7 @@ static void apply_peeking_visibility(bool peeking)
     set_obj_hidden(s_drw.top_bar, peeking);
     set_obj_hidden(s_drw.left_panel, peeking);
     set_obj_hidden(s_drw.fine_dock, peeking);
+    set_obj_hidden(s_drw.lbl_full_name, true); /* 松手后由 refresh 恢复 */
     if (peeking) {
         set_obj_hidden(s_drw.btn_fav_float, true);
     }
@@ -915,17 +908,8 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_set_pos(s_drw.ind_top_cat, 6, 53);
     lv_obj_set_size(s_drw.ind_top_cat, 95, 2);
 
-    static const char *const k_brand_names[ZVP_DRW_BRAND_COUNT] = {
-        ZVP_TR("索尼", "Sony", "Sony", "Sony", "Sony", "Sony"),
-        ZVP_TR("富士", "Fuji", "Fuji", "Fuji", "Fuji", "Fuji"),
-        ZVP_TR("理光", "Ricoh", "Ricoh", "Ricoh", "Ricoh", "Ricoh"),
-        ZVP_TR("松下", "Lumix", "Lumix", "Lumix", "Lumix", "Lumix"),
-        ZVP_TR("哈徕", "Hs/Lc", "Hs/Lc", "Hs/Lc", "Hs/Lc", "Hs/Lc"),
-        ZVP_TR("电影", "Cine", "Phim", "シネ", "หนัง", "Cine"),
-        ZVP_TR("其他", "Other", "Khác", "他", "อื่น", "Lain"),
-    };
     for (int i = 0; i < ZVP_DRW_BRAND_COUNT; i++) {
-        lv_obj_t *b = make_top_brand_btn(s_drw.top_bar, k_brand_names[i], &zvp_font_zh20,
+        lv_obj_t *b = make_top_brand_btn(s_drw.top_bar, zvp_ui_lut_category_label((uint8_t)(i + 1)), &zvp_font_zh20,
                                          on_top_brand_clicked, (void *)(uintptr_t)(i + 1),
                                          &s_drw.ind_top_brands[i]);
         lv_obj_set_flex_grow(b, 1);
@@ -941,6 +925,16 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_set_pos(s_drw.ind_top_sd, 10, 53);
     lv_obj_set_size(s_drw.ind_top_sd, 44, 2);
     lv_obj_add_flag(s_drw.btn_top_sd, LV_OBJ_FLAG_HIDDEN);
+
+    /* 右上角滤镜全名小字：宽度随文字，右缘固定，不拦截触摸 */
+    s_drw.lbl_full_name = zvp_ui_make_label(scr, "", &zvp_font_zh18, ZVP_COLOR_WHITE);
+    lv_obj_set_style_bg_color(s_drw.lbl_full_name, ZVP_COLOR_BG_BLACK, 0);
+    lv_obj_set_style_bg_opa(s_drw.lbl_full_name, ZVP_OPA_HUD_LIGHT, 0);
+    lv_obj_set_style_pad_hor(s_drw.lbl_full_name, 8, 0);
+    lv_obj_set_style_pad_ver(s_drw.lbl_full_name, 4, 0);
+    lv_obj_align(s_drw.lbl_full_name, LV_ALIGN_TOP_RIGHT, -12, 12);
+    lv_obj_clear_flag(s_drw.lbl_full_name, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_drw.lbl_full_name, LV_OBJ_FLAG_HIDDEN);
 
     /* 2. 左侧无框滤镜栏 (0, 56, 108, 372, B1 opa=68) */
     s_drw.left_panel = lv_obj_create(scr);
@@ -1197,7 +1191,7 @@ void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
     s_drw.peeking = false;
     if (rt->lut.active_sel > 0u && rt->lut.active_sel < rt->lut.num_slots) {
         if (!(s_drw.cat == ZVP_LUT_CAT_FAV && zvp_lut_is_favorite(&rt->lut, rt->lut.active_sel))) {
-            s_drw.cat = lut_slot_category(&rt->lut, rt->lut.active_sel);
+            s_drw.cat = zvp_lut_slot_category(&rt->lut, rt->lut.active_sel);
             s_drw.last_brand_cat = s_drw.cat;
         }
         rebuild_visible_rows(&rt->lut);
@@ -1412,6 +1406,15 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
         zvp_ui_set_text_color_if_changed(s_drw.lbl_fav_txt, fc);
     }
 
+    /* 顶栏展开时占满整行，全名让位 */
+    bool show_name = show_fine && !s_drw.top_expanded && !s_drw.peeking;
+    if (show_name) {
+        char name_buf[ZVP_LUT_NAME_BYTES];
+        zvp_lut_full_display_name(rt->lut.look_ids[cur_sel], rt->lut.look_names[cur_sel], name_buf, sizeof(name_buf));
+        zvp_ui_set_label_if_changed(s_drw.lbl_full_name, name_buf);
+    }
+    set_obj_hidden(s_drw.lbl_full_name, !show_name);
+
     set_obj_hidden(s_drw.fine_dock, !show_fine || s_drw.peeking);
     set_obj_hidden(s_drw.ruler_bar, !show_fine || !s_drw.ruler_open);
 
@@ -1461,6 +1464,7 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
         set_obj_hidden(s_drw.btn_fav_float, true);
         set_obj_hidden(s_drw.fine_dock, true);
         set_obj_hidden(s_drw.ruler_bar, true);
+        set_obj_hidden(s_drw.lbl_full_name, true);
         return;
     }
 

@@ -3226,6 +3226,110 @@ const char *zvp_lut_short_display_name(const char *look_id, const char *raw_name
     return "LUT";
 }
 
+void zvp_lut_full_display_name(const char *look_id, const char *raw_name, char *out, size_t cap)
+{
+    static const struct {
+        const char *id;
+        const char *full_name;
+    } k_full_map[] = {
+        { "zve10m2-st", "Standard" },
+        { "zve10m2-vv", "Vivid" },
+        { "zve10m2-vv2", "Vivid 2" },
+        { "zve10m2-nt", "Neutral" },
+        { "zve10m2-pt", "Portrait" },
+        { "zve10m2-fl", "Film" },
+        { "zve10m2-fl2", "Film 2" },
+        { "zve10m2-fl3", "Film 3" },
+        { "zve10m2-in", "Instant" },
+        { "zve10m2-sh", "Soft High-key" },
+        { "zve10m2-bw", "Black & White" },
+        { "zve10m2-se", "Sepia" },
+        { "zv1m2-st", "Standard" },
+        { "zv1m2-vv", "Vivid" },
+        { "zv1m2-vv2", "Vivid 2" },
+        { "zv1m2-nt", "Neutral" },
+        { "zv1m2-pt", "Portrait" },
+        { "zv1m2-fl", "Film" },
+        { "zv1m2-fl2", "Film 2" },
+        { "zv1m2-fl3", "Film 3" },
+        { "zv1m2-in", "Instant" },
+        { "zv1m2-sh", "Soft High-key" },
+        { "zv1m2-bw", "Black & White" },
+        { "zv1m2-se", "Sepia" },
+        { "fuji-provia", "Provia" },
+        { "fuji-velvia", "Velvia" },
+        { "fuji-astia", "Astia" },
+        { "fuji-cc", "Classic Chrome" },
+        { "fuji-pnstd", "Pro Neg. Std" },
+        { "fuji-pnhi", "Pro Neg. Hi" },
+        { "fuji-eterna", "Eterna" },
+        { "fuji-reala", "Reala Ace" },
+        { "fuji-nc", "Classic Neg." },
+        { "fuji-nn", "Nostalgic Neg." },
+        { "fuji-ebb", "Eterna Bleach Bypass" },
+        { "fuji-acros", "Acros" },
+        { "ricoh-gr-std", "GR Standard" },
+        { "ricoh-gr-vivid", "GR Vivid" },
+        { "ricoh-gr-pos", "GR Positive Film" },
+        { "ricoh-gr-neg", "GR Negative Film" },
+        { "ricoh-gr-mono", "GR Monotone" },
+        { "ricoh-gr-smono", "GR Soft Monotone" },
+        { "ricoh-gr-hmono", "GR Hard Monotone" },
+        { "g9m2-classic-neo", "G9 II Classic Neo" },
+        { "g9m2-leica-mono", "G9 II Leica Monochrome" },
+        { "g9m2-mono-d", "G9 II Monochrome D" },
+        { "g9m2-mono-s", "G9 II Monochrome S" },
+        { "g9m2-cine-d2", "G9 II Cinelike D2" },
+        { "g9m2-cine-v2", "G9 II Cinelike V2" },
+        { "g9m2-flat", "G9 II Flat" },
+        { "pentax-bright", "Pentax Bright" },
+        { "pentax-landscape", "Pentax Landscape" },
+        { "pentax-natural", "Pentax Natural" },
+        { "pentax-portrait", "Pentax Portrait" },
+        { "pentax-vibrant", "Pentax Vibrant" },
+        { "leica-m8", "Leica M8" },
+        { "leica-classic", "Leica Classic" },
+        { "leica-natural", "Leica Natural" },
+        { "hasselblad-natural", "Hasselblad Natural" },
+        { "hasselblad-x2d", "Hasselblad X2D" },
+        { "hasselblad-hncsf", "Hasselblad HNCS" },
+        { "arri-neutral", "ARRI Neutral" },
+        { "arri-bleach", "ARRI Bleach" },
+        { "arri-eastman", "ARRI Eastman" },
+        { "arri-eastmanrm", "ARRI Eastman RM" },
+        { "arri-eterna", "ARRI Eterna" },
+        { "arri-iceblue", "ARRI Ice Blue" },
+        { "arri-jamaica", "ARRI Jamaica" },
+        { "arri-tungsten", "ARRI Tungsten" },
+        { "arri-vision", "ARRI Vision" },
+        { "arri-visionteal", "ARRI Vision Teal" },
+        { "red-ipp2-soft", "RED IPP2 Soft" },
+        { "red-filmbias", "RED Film Bias" },
+        { "red-bleach", "RED Bleach" },
+        { "red-offset", "RED Offset" },
+        { "red-achromic", "RED Achromic" },
+        { "cineon-2383", "Kodak 2383" },
+        { "cineon-3513", "Fuji 3513DI" },
+        { "nikon-nlog709", "Nikon N-Log" },
+    };
+    if (!out || cap == 0u) {
+        return;
+    }
+    const char *src = (raw_name && raw_name[0]) ? raw_name : "LUT";
+    for (size_t i = 0u; look_id && look_id[0] && i < sizeof(k_full_map) / sizeof(k_full_map[0]); i++) {
+        if (strcmp(look_id, k_full_map[i].id) == 0) {
+            snprintf(out, cap, "%s", k_full_map[i].full_name);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", src);
+    for (char *p = out; *p; p++) {
+        if (*p == '_') {
+            *p = ' ';
+        }
+    }
+}
+
 bool zvp_lut_get_base_slot_packet(const zvp_lut_ctx_t *ctx,
                                   uint32_t sel,
                                   zvp_lut_slot_packet_t *out_pkt)
@@ -3418,18 +3522,89 @@ uint32_t zvp_lut_favorite_count(const zvp_lut_ctx_t *ctx)
     return n;
 }
 
-static uint32_t lut_adjacent_slot(const zvp_lut_ctx_t *ctx, uint32_t from, int dir, bool fav_only)
+uint8_t zvp_lut_slot_category(const zvp_lut_ctx_t *lut, uint32_t slot)
 {
-    uint32_t n = ctx->num_slots < ZVP_LUT_NUM_SLOTS ? ctx->num_slots : ZVP_LUT_NUM_SLOTS;
+    if (!lut || slot == 0u || slot >= lut->num_slots) {
+        return ZVP_LUT_CAT_SONY;
+    }
+    const char *id = lut->look_ids[slot];
+    if (strncmp(id, "fuji-", 5) == 0) {
+        return ZVP_LUT_CAT_FUJI;
+    }
+    if (strncmp(id, "ricoh-", 6) == 0) {
+        return ZVP_LUT_CAT_RICOH;
+    }
+    if (strncmp(id, "g9m2-", 5) == 0 || strncmp(id, "lumix-", 6) == 0 || strncmp(id, "pana-", 5) == 0) {
+        return ZVP_LUT_CAT_LUMIX;
+    }
+    if (strncmp(id, "hassel", 6) == 0 || strncmp(id, "hn-", 3) == 0 || strncmp(id, "leica-", 6) == 0) {
+        return ZVP_LUT_CAT_HASSEL_LEICA;
+    }
+    if (strncmp(id, "arri-", 5) == 0 || strncmp(id, "slog3-", 6) == 0 ||
+        strncmp(id, "red-", 4) == 0 || strncmp(id, "cineon-", 7) == 0 ||
+        strncmp(id, "kodak-", 6) == 0) {
+        return ZVP_LUT_CAT_CINEMA;
+    }
+    if (strncmp(id, "zve10m2-", 8) == 0 || strncmp(id, "zv1m2-", 6) == 0 || strncmp(id, "sony-", 5) == 0) {
+        return ZVP_LUT_CAT_SONY;
+    }
+    return ZVP_LUT_CAT_OTHER;
+}
+
+uint8_t zvp_lut_browse_category(const zvp_lut_ctx_t *ctx)
+{
+    if (!ctx) {
+        return ZVP_LUT_CAT_SONY;
+    }
+    if (ctx->browse_fav && zvp_lut_is_favorite(ctx, ctx->active_sel)) {
+        return ZVP_LUT_CAT_FAV;
+    }
+    return zvp_lut_slot_category(ctx, ctx->active_sel);
+}
+
+static bool lut_slot_in_list(const zvp_lut_ctx_t *ctx, uint32_t slot, uint8_t cat)
+{
+    return cat == ZVP_LUT_CAT_FAV ? ctx->favorite[slot] : zvp_lut_slot_category(ctx, slot) == cat;
+}
+
+static uint32_t lut_slot_limit(const zvp_lut_ctx_t *ctx)
+{
+    return ctx->num_slots < ZVP_LUT_NUM_SLOTS ? ctx->num_slots : ZVP_LUT_NUM_SLOTS;
+}
+
+bool zvp_lut_browse_position(const zvp_lut_ctx_t *ctx, uint32_t *out_pos, uint32_t *out_count)
+{
+    if (!ctx || !ctx->initialized || ctx->active_sel == 0u || ctx->active_sel >= lut_slot_limit(ctx)) {
+        return false;
+    }
+    const uint8_t cat = zvp_lut_browse_category(ctx);
+    uint32_t pos = 0u;
+    uint32_t count = 0u;
+    for (uint32_t s = 1u; s < lut_slot_limit(ctx); s++) {
+        if (lut_slot_in_list(ctx, s, cat)) {
+            count++;
+            if (s == ctx->active_sel) {
+                pos = count;
+            }
+        }
+    }
+    if (out_pos) *out_pos = pos;
+    if (out_count) *out_count = count;
+    return pos != 0u;
+}
+
+static uint32_t lut_adjacent_slot(const zvp_lut_ctx_t *ctx, uint32_t from, int dir, uint8_t cat)
+{
+    uint32_t n = lut_slot_limit(ctx);
     if (n < 2u) {
         return 0u;
     }
     uint32_t cur = from < n ? from : 0u;
     uint32_t step = dir > 0 ? 1u : n - 1u;
-    /* 跳过槽 0（关闭滤镜）；转满一圈后仍可命中唯一的当前收藏 */
+    /* 跳过槽 0（关闭滤镜）；转满一圈后仍可命中列表里唯一的当前滤镜 */
     for (uint32_t i = 0u; i < n; i++) {
         cur = (cur + step) % n;
-        if (cur != 0u && (!fav_only || ctx->favorite[cur])) {
+        if (cur != 0u && lut_slot_in_list(ctx, cur, cat)) {
             return cur;
         }
     }
@@ -3441,7 +3616,7 @@ uint32_t zvp_lut_adjacent_favorite(const zvp_lut_ctx_t *ctx, int delta)
     if (!ctx || !ctx->initialized || delta == 0) {
         return 0u;
     }
-    return lut_adjacent_slot(ctx, ctx->active_sel, delta, true);
+    return lut_adjacent_slot(ctx, ctx->active_sel, delta, ZVP_LUT_CAT_FAV);
 }
 
 uint32_t zvp_lut_step_target(const zvp_lut_ctx_t *ctx, int delta)
@@ -3449,10 +3624,10 @@ uint32_t zvp_lut_step_target(const zvp_lut_ctx_t *ctx, int delta)
     if (!ctx || !ctx->initialized || delta == 0) {
         return 0u;
     }
-    const bool fav_only = zvp_lut_favorite_count(ctx) > 0u;
+    const uint8_t cat = zvp_lut_browse_category(ctx);
     uint32_t sel = ctx->active_sel;
     for (int left = delta > 0 ? delta : -delta; left > 0; left--) {
-        sel = lut_adjacent_slot(ctx, sel, delta, fav_only);
+        sel = lut_adjacent_slot(ctx, sel, delta, cat);
         if (sel == 0u) {
             break;
         }

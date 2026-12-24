@@ -498,7 +498,8 @@ static bool handle_thumb_req(int fd, zvp_share_ctx_t *ctx, const char *query,
         pthread_mutex_lock(&s_thumb_fsys_lock);
         int fh = -1;
         if (ctx->ops.open_ro(path, &fh) == 0 && fh >= 0) {
-            size_t hdr_want = (io_cap < ZVP_HTTP_HDR_READ) ? io_cap : ZVP_HTTP_HDR_READ;
+            /* Sony lists the 1920x1080 JPEG preview ~100 KB in, past the grid's 64 KB read. */
+            size_t hdr_want = (want_preview || io_cap < ZVP_HTTP_HDR_READ) ? io_cap : ZVP_HTTP_HDR_READ;
             size_t got = 0u;
             while (got < hdr_want) {
                 int r = ctx->ops.read_ro(fh, io_buf + got, (uint32_t)(hdr_want - got));
@@ -506,7 +507,12 @@ static bool handle_thumb_req(int fd, zvp_share_ctx_t *ctx, const char *query,
                 got += (size_t)r;
             }
             uint32_t off = 0u, len = 0u;
-            bool has_thumb = zvp_share_extract_thumb_range(io_buf, got, kind, &off, &len);
+            bool has_thumb = want_preview &&
+                             zvp_share_extract_preview_range(io_buf, got, kind, cur_sz,
+                                                             max_thumb_sz, &off, &len);
+            if (!has_thumb) {
+                has_thumb = zvp_share_extract_thumb_range(io_buf, got, kind, &off, &len);
+            }
             if (has_thumb && (size_t)off + (size_t)len <= got) {
                 (void)ctx->ops.close_ro(fh);
                 pthread_mutex_unlock(&s_thumb_fsys_lock);
@@ -750,6 +756,207 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
     return ok && use_ka;
 }
 
+/* Multi-file download: the page posts newline-separated paths to /api/zip_add in small pieces (a
+ * request is limited to 4 KB), then opens /api/zip?id=N once. Lists stay until their slot is
+ * reused, because phones may request the same download twice. */
+#define ZVP_ZIP_SLOTS     4
+#define ZVP_ZIP_LIST_MAX  (64u * 1024u)
+#define ZVP_ZIP_MAX_FILES 1000u
+
+static pthread_mutex_t s_zip_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t id; uint32_t seq; size_t len; char *list; } s_zip[ZVP_ZIP_SLOTS];
+static uint32_t s_zip_seq = 0u;
+
+static bool zip_list_append(uint64_t id, const char *body, size_t len)
+{
+    if (id == 0u || len == 0u) return false;
+    bool ok = false;
+    pthread_mutex_lock(&s_zip_lock);
+    int sl = -1, oldest = 0;
+    for (int i = 0; i < ZVP_ZIP_SLOTS; ++i) {
+        if (s_zip[i].id == id) sl = i;
+        if (s_zip[i].seq < s_zip[oldest].seq) oldest = i;
+    }
+    if (sl < 0) {
+        sl = oldest;
+        s_zip[sl].id = id;
+        s_zip[sl].len = 0u;
+        s_zip[sl].seq = ++s_zip_seq;
+    }
+    size_t need = s_zip[sl].len + len + 2u;
+    char *nb = (need <= ZVP_ZIP_LIST_MAX) ? (char *)realloc(s_zip[sl].list, need) : NULL;
+    if (nb) {
+        memcpy(nb + s_zip[sl].len, body, len);
+        s_zip[sl].len += len;
+        nb[s_zip[sl].len++] = '\n';
+        nb[s_zip[sl].len] = '\0';
+        s_zip[sl].list = nb;
+        ok = true;
+    }
+    pthread_mutex_unlock(&s_zip_lock);
+    return ok;
+}
+
+static char *zip_list_copy(uint64_t id)
+{
+    char *out = NULL;
+    pthread_mutex_lock(&s_zip_lock);
+    for (int i = 0; id != 0u && i < ZVP_ZIP_SLOTS; ++i) {
+        if (s_zip[i].id == id && s_zip[i].list && s_zip[i].len > 0u) {
+            out = (char *)malloc(s_zip[i].len + 1u);
+            if (out) memcpy(out, s_zip[i].list, s_zip[i].len + 1u);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&s_zip_lock);
+    return out;
+}
+
+static bool zip_name_used(const zvp_zip_entry_t *ents, uint32_t n, const char *name)
+{
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (strcasecmp(ents[i].name, name) == 0) return true;
+    }
+    return false;
+}
+
+/* Two DCIM folders can hold the same file name: add the folder, then a number. */
+static void zip_pick_name(zvp_zip_entry_t *ents, uint32_t n, const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    char base[40], dir[13] = { 0 };
+    sanitize_filename(slash ? slash + 1 : path, base, sizeof(base));
+    snprintf(ents[n].name, sizeof(ents[n].name), "%s", base);
+    if (!zip_name_used(ents, n, ents[n].name)) return;
+    if (slash) {
+        const char *d = slash;
+        while (d > path && d[-1] != '/') d--;
+        size_t dl = (size_t)(slash - d);
+        if (dl >= sizeof(dir)) dl = sizeof(dir) - 1u;
+        memcpy(dir, d, dl);
+        snprintf(ents[n].name, sizeof(ents[n].name), "%s_%s", dir, base);
+    }
+    if (zip_name_used(ents, n, ents[n].name)) {
+        snprintf(ents[n].name, sizeof(ents[n].name), "%u_%s", (unsigned)(n + 1u), base);
+    }
+}
+
+static bool zip_send_file(int fd, zvp_share_ctx_t *ctx, const char *path, zvp_zip_entry_t *e,
+                          uint8_t *buf, size_t cap)
+{
+    int fh = -1;
+    if (ctx->ops.open_ro(path, &fh) != 0 || fh < 0) return false;
+    uint32_t rem = e->size;
+    bool ok = true;
+    uint8_t bh[5];
+    e->crc = 0u;
+    if (rem == 0u) ok = send_all(fd, bh, zvp_share_zip_block_header(0u, true, bh)) == 0;
+    while (ok && rem > 0u && !s_http_stop) {
+        /* cap is a multiple of ZVP_ZIP_BLOCK, so only the file's last block is short. */
+        uint32_t want = (rem > cap) ? (uint32_t)cap : rem, got = 0u;
+        while (got < want) {
+            int r = ctx->ops.read_ro(fh, buf + got, want - got);
+            if (r <= 0) break;
+            got += (uint32_t)r;
+        }
+        if (got != want) { ok = false; break; }
+        e->crc = zvp_share_crc32_update(e->crc, buf, want);
+        rem -= want;
+        for (uint32_t o = 0u; ok && o < want; o += ZVP_ZIP_BLOCK) {
+            uint32_t bl = (want - o > ZVP_ZIP_BLOCK) ? ZVP_ZIP_BLOCK : (want - o);
+            bool last = (rem == 0u && o + bl == want);
+            ok = send_all(fd, bh, zvp_share_zip_block_header(bl, last, bh)) == 0 &&
+                 send_all(fd, buf + o, bl) == 0;
+        }
+    }
+    (void)ctx->ops.close_ro(fh);
+    return ok && rem == 0u;
+}
+
+static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query,
+                           uint8_t *io_buf, size_t io_cap, bool keep_alive, bool head_only)
+{
+    char ids[24] = { 0 };
+    (void)extract_query_param(query, "id", ids, sizeof(ids));
+    char *list = zip_list_copy(strtoull(ids, NULL, 10));
+    uint32_t lines = 0u;
+    for (const char *c = list; c && *c; ++c) lines += (*c == '\n');
+    if (lines > ZVP_ZIP_MAX_FILES) lines = ZVP_ZIP_MAX_FILES;
+    zvp_zip_entry_t *ents = lines ? (zvp_zip_entry_t *)calloc(lines, sizeof(*ents)) : NULL;
+    const char **paths = lines ? (const char **)calloc(lines, sizeof(*paths)) : NULL;
+    uint32_t n = 0u;
+    uint64_t total = 0u, cd_size = 0u;
+    if (ents && paths && ctx->ops.stat_path && ctx->ops.open_ro && ctx->ops.read_ro && ctx->ops.close_ro) {
+        char *save = NULL;
+        for (char *ln = strtok_r(list, "\r\n", &save); ln && n < lines; ln = strtok_r(NULL, "\r\n", &save)) {
+            zvp_share_media_item_t tm;
+            memset(&tm, 0, sizeof(tm));
+            uint64_t sz = 0u;
+            if (!is_safe_fs_path(ln) || ctx->ops.stat_path(ln, &sz, &tm) != 0 || sz > UINT32_MAX) continue;
+            zip_pick_name(ents, n, ln);
+            ents[n].size = (uint32_t)sz;
+            ents[n].dos_time = zvp_share_zip_dos_time(&tm);
+            ents[n].offset = (uint32_t)total;
+            paths[n] = ln;
+            size_t nl = strlen(ents[n].name);
+            total += 30u + nl + zvp_share_zip_packed_size(sz) + 16u;
+            cd_size += 46u + nl;
+            n++;
+            if (total + cd_size + 22u > UINT32_MAX) break;
+        }
+    }
+    bool ok = false;
+    if (n == 0u || total + cd_size + 22u > UINT32_MAX) {
+        bool big = (n != 0u);
+        ok = send_simple_resp(fd, big ? 413 : 404, big ? "Payload Too Large" : "Not Found", "text/plain",
+                              big ? "too big" : "missing", 7u, NULL, keep_alive, head_only);
+        free(paths);
+        free(ents);
+        free(list);
+        return ok;
+    }
+
+    char hdr[384];
+    int hn = snprintf(hdr, sizeof(hdr),
+                      "HTTP/1.1 200 OK\r\n"
+                      "Content-Type: application/zip\r\n"
+                      "Content-Length: %llu\r\n"
+                      "Content-Disposition: attachment; filename=\"ZV-E10_%u_files.zip\"\r\n"
+                      "Cache-Control: no-store\r\n"
+                      "X-Content-Type-Options: nosniff\r\n"
+                      "Connection: close\r\n\r\n",
+                      (unsigned long long)(total + cd_size + 22u), (unsigned)n);
+    ok = (hn > 0 && (size_t)hn < sizeof(hdr) && send_all(fd, hdr, (size_t)hn) == 0);
+    if (ok && !head_only) {
+        uint8_t *big_buf = (uint8_t *)malloc(ZVP_HTTP_LARGE_CHK_SZ);
+        uint8_t *buf = big_buf ? big_buf : io_buf;
+        size_t cap = big_buf ? ZVP_HTTP_LARGE_CHK_SZ : io_cap;
+        uint8_t rec[128];
+        int one = 1;
+        if (s_fn_sso) (void)s_fn_sso(fd, IPPROTO_TCP, TCP_CORK, &one, (socklen_t)sizeof(one));
+        uint64_t t0 = zvp_monotonic_ms();
+        for (uint32_t i = 0u; ok && i < n; ++i) {
+            ok = send_all(fd, rec, zvp_share_zip_local(&ents[i], rec, sizeof(rec))) == 0 &&
+                 zip_send_file(fd, ctx, paths[i], &ents[i], buf, cap) &&
+                 send_all(fd, rec, zvp_share_zip_descriptor(&ents[i], rec)) == 0;
+        }
+        for (uint32_t i = 0u; ok && i < n; ++i) {
+            ok = send_all(fd, rec, zvp_share_zip_central(&ents[i], rec, sizeof(rec))) == 0;
+        }
+        if (ok) ok = send_all(fd, rec, zvp_share_zip_end(n, (uint32_t)cd_size, (uint32_t)total, rec)) == 0;
+        int zero = 0;
+        if (s_fn_sso) (void)s_fn_sso(fd, IPPROTO_TCP, TCP_CORK, &zero, (socklen_t)sizeof(zero));
+        free(big_buf);
+        if (ok) __atomic_add_fetch(&ctx->http_bytes_sent, total, __ATOMIC_RELAXED);
+        zvp_logf("[share] http zip files=%u %lluB in %llums ok=%d", (unsigned)n,
+                 (unsigned long long)total, (unsigned long long)(zvp_monotonic_ms() - t0), ok ? 1 : 0);
+    }
+    free(paths);
+    free(ents);
+    free(list);
+    return false;   /* the response says Connection: close */
+}
+
 static void *apply_wifi_bg_thread(void *arg)
 {
     zvp_share_ctx_t *ctx = (zvp_share_ctx_t *)arg;
@@ -929,6 +1136,16 @@ static bool dispatch_one_request(int cfd, zvp_share_ctx_t *ctx, uint8_t *io_buf,
         cont = handle_thumb_req(cfd, ctx, query, req, io_buf, io_cap, keep_alive, is_head);
     } else if (is_get && strcmp(target, "/api/file") == 0) {
         cont = handle_file_req(cfd, ctx, query, req, io_buf, io_cap, keep_alive, is_head);
+    } else if (is_get && strcmp(target, "/api/zip") == 0) {
+        cont = handle_zip_req(cfd, ctx, query, io_buf, io_cap, keep_alive, is_head);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/zip_add") == 0) {
+        char ids[24] = { 0 };
+        (void)extract_query_param(query, "id", ids, sizeof(ids));
+        /* Never accept a list that was cut off by the request buffer. */
+        bool added = body_have == content_len && zip_list_append(strtoull(ids, NULL, 10), body, body_have);
+        const char *js = added ? "{\"ok\":true}" : "{\"ok\":false}";
+        cont = send_simple_resp(cfd, 200, "OK", "application/json", js, strlen(js), NULL,
+                                keep_alive && body_have == content_len, false);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/scan") == 0) {
         pthread_mutex_lock(&s_media_lock);
         int rc = zvp_share_refresh_media(ctx);

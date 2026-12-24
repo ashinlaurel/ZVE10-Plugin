@@ -274,6 +274,7 @@ typedef struct zvp_lut_ctx {
     bool             favorite[ZVP_LUT_NUM_SLOTS];
     char             favorite_ids[ZVP_LUT_VISIBLE_LOOKS][ZVP_LUT_ID_BYTES];
     uint8_t          favorite_count;
+    bool             browse_fav; /* 当前滤镜选自抽屉收藏页：拨杆只走收藏（不落盘） */
 
     int      last_hook_rc;
     int      last_apply_rc;
@@ -288,6 +289,18 @@ typedef struct zvp_lut_ctx {
     uint8_t  bundle_bytes[ZVP_LUT_BUNDLE_MAX_BYTES];
     zvp_lut_platform_ops_t ops;
 } zvp_lut_ctx_t;
+
+typedef enum {
+    ZVP_LUT_CAT_FAV = 0,
+    ZVP_LUT_CAT_SONY = 1,
+    ZVP_LUT_CAT_FUJI = 2,
+    ZVP_LUT_CAT_RICOH = 3,
+    ZVP_LUT_CAT_LUMIX = 4,
+    ZVP_LUT_CAT_HASSEL_LEICA = 5,
+    ZVP_LUT_CAT_CINEMA = 6,
+    ZVP_LUT_CAT_OTHER = 7,
+    ZVP_LUT_CAT_COUNT = 8
+} zvp_lut_cat_e;
 
 /* 纯工具与校验接口 */
 uint32_t zvp_lut_crc32(const void *data, size_t len);
@@ -339,7 +352,15 @@ bool zvp_lut_is_favorite(const zvp_lut_ctx_t *ctx, uint32_t slot);
 uint32_t zvp_lut_favorite_count(const zvp_lut_ctx_t *ctx);
 /* 从当前滤镜按抽屉收藏页同序循环到下一个 (delta>0) / 上一个收藏槽位；无收藏返回 0 */
 uint32_t zvp_lut_adjacent_favorite(const zvp_lut_ctx_t *ctx, int delta);
-/* 从当前滤镜走 |delta| 步：有收藏时只走收藏，否则走全部滤镜（不停在“关闭”）；无滤镜返回 0 */
+/* 滤镜槽位所属的抽屉分类 (ZVP_LUT_CAT_SONY..ZVP_LUT_CAT_OTHER) */
+uint8_t zvp_lut_slot_category(const zvp_lut_ctx_t *ctx, uint32_t slot);
+/* 拨杆当前浏览的列表：ZVP_LUT_CAT_FAV 或当前滤镜的分类 */
+uint8_t zvp_lut_browse_category(const zvp_lut_ctx_t *ctx);
+/* 当前滤镜在浏览列表中的序号 (1 起) 与总数；未启用滤镜返回 false */
+bool zvp_lut_browse_position(const zvp_lut_ctx_t *ctx, uint32_t *out_pos, uint32_t *out_count);
+/* 滤镜全名（如 "Classic Chrome"）；未知滤镜回退为原始名并把下划线换成空格 */
+void zvp_lut_full_display_name(const char *look_id, const char *raw_name, char *out, size_t cap);
+/* 从当前滤镜在浏览列表内走 |delta| 步，与抽屉同序、首尾循环、不跨分类；无滤镜返回 0 */
 uint32_t zvp_lut_step_target(const zvp_lut_ctx_t *ctx, int delta);
 int  zvp_lut_toggle_favorite(zvp_lut_ctx_t *ctx, uint32_t slot, bool *out_fav);
 int  zvp_lut_begin_fine_tune(zvp_lut_ctx_t *ctx, uint32_t sel);

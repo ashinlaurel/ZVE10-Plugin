@@ -882,6 +882,195 @@ bool zvp_share_extract_thumb_range(const uint8_t *hdr, size_t hdr_len,
     return false;
 }
 
+/* CIPA DC-007 MPF index: tag 0xB002 holds one 16-byte entry per image. Offsets are relative
+ * to the MPF TIFF header; the first image is the full-size photo itself and is skipped. */
+static bool scan_mpf_preview(const uint8_t *mp, size_t avail, uint32_t base_in_file,
+                             uint64_t file_size, uint32_t max_len,
+                             uint32_t *out_off, uint32_t *out_len)
+{
+    if (avail < 8u) return false;
+    bool le;
+    if (mp[0] == 'I' && mp[1] == 'I') le = true;
+    else if (mp[0] == 'M' && mp[1] == 'M') le = false;
+    else return false;
+    if (rd_u16(mp + 2u, le) != 42u) return false;
+
+    uint64_t ifd = rd_u32(mp + 4u, le);
+    if (ifd + 2u > avail) return false;
+    uint16_t cnt = rd_u16(mp + ifd, le);
+    if (cnt > 64u || ifd + 2u + (uint64_t)cnt * 12u > avail) return false;
+
+    uint32_t best_off = 0u, best_len = 0u;
+    for (uint16_t i = 0u; i < cnt; ++i) {
+        const uint8_t *ent = mp + ifd + 2u + (size_t)i * 12u;
+        if (rd_u16(ent, le) != 0xB002u) continue;
+        uint32_t bytes = rd_u32(ent + 4u, le);
+        uint64_t tab = rd_u32(ent + 8u, le);
+        if (bytes < 32u || tab + bytes > avail) return false;
+        for (uint32_t k = 16u; k + 16u <= bytes; k += 16u) {
+            uint32_t len = rd_u32(mp + tab + k + 4u, le);
+            uint32_t rel = rd_u32(mp + tab + k + 8u, le);
+            uint64_t off = (uint64_t)base_in_file + rel;
+            if (rel == 0u || len <= 256u || len > max_len || len <= best_len) continue;
+            if (off > UINT32_MAX || off + len > file_size) continue;
+            best_off = (uint32_t)off;
+            best_len = len;
+        }
+        break;
+    }
+    if (best_len == 0u) return false;
+    *out_off = best_off;
+    *out_len = best_len;
+    return true;
+}
+
+bool zvp_share_extract_preview_range(const uint8_t *hdr, size_t hdr_len,
+                                     zvp_share_media_kind_t kind,
+                                     uint64_t file_size, uint32_t max_len,
+                                     uint32_t *out_offset, uint32_t *out_len)
+{
+    if (!hdr || hdr_len < 16u || !out_offset || !out_len) return false;
+    *out_offset = 0u;
+    *out_len = 0u;
+
+    if (kind == ZVP_MEDIA_ARW) {
+        uint32_t off = 0u, len = 0u;
+        if (!scan_tiff_ifd_thumb(hdr, hdr_len, 0u, false, &off, &len) ||
+            len > max_len || (uint64_t)off + len > file_size) {
+            return false;
+        }
+        *out_offset = off;
+        *out_len = len;
+        return true;
+    }
+    if (kind != ZVP_MEDIA_JPG || hdr[0] != 0xFFu || hdr[1] != 0xD8u) return false;
+
+    size_t pos = 2u;
+    while (pos + 4u <= hdr_len && hdr[pos] == 0xFFu) {
+        uint8_t marker = hdr[pos + 1u];
+        if (marker == 0xDAu || marker == 0xD9u) break;
+        size_t seg_len = ((size_t)hdr[pos + 2u] << 8) | hdr[pos + 3u];
+        if (seg_len < 2u || pos + 2u + seg_len > hdr_len) break;
+        if (marker == 0xE2u && seg_len >= 14u && memcmp(hdr + pos + 4u, "MPF\0", 4u) == 0) {
+            return scan_mpf_preview(hdr + pos + 8u, seg_len - 6u, (uint32_t)(pos + 8u),
+                                    file_size, max_len, out_offset, out_len);
+        }
+        pos += 2u + seg_len;
+    }
+    return false;
+}
+
+uint32_t zvp_share_crc32_update(uint32_t crc, const uint8_t *p, size_t n)
+{
+    static uint32_t tab[4][256];
+    static bool ready = false;
+    if (!__atomic_load_n(&ready, __ATOMIC_ACQUIRE)) {
+        /* Workers racing here write identical values. */
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+            tab[0][i] = c;
+        }
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            for (int t = 1; t < 4; ++t) tab[t][i] = (tab[t - 1][i] >> 8) ^ tab[0][tab[t - 1][i] & 0xFFu];
+        }
+        __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    }
+    crc = ~crc;
+    while (n >= 4u) {
+        crc ^= rd_u32(p, true);
+        crc = tab[3][crc & 0xFFu] ^ tab[2][(crc >> 8) & 0xFFu] ^ tab[1][(crc >> 16) & 0xFFu] ^ tab[0][crc >> 24];
+        p += 4u;
+        n -= 4u;
+    }
+    while (n-- > 0u) crc = (crc >> 8) ^ tab[0][(crc ^ *p++) & 0xFFu];
+    return ~crc;
+}
+
+static uint8_t *wr16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    return p + 2;
+}
+
+static uint8_t *wr32(uint8_t *p, uint32_t v)
+{
+    return wr16(wr16(p, v & 0xFFFFu), v >> 16);
+}
+
+uint32_t zvp_share_zip_dos_time(const zvp_share_media_item_t *t)
+{
+    if (!t || t->year < 1980u || t->year > 2107u || t->month < 1u || t->month > 12u ||
+        t->day < 1u || t->day > 31u || t->hour > 23u || t->min > 59u || t->sec > 59u) {
+        return (1u << 21) | (1u << 16);   /* 1980-01-01 */
+    }
+    return ((uint32_t)(t->year - 1980u) << 25) | ((uint32_t)t->month << 21) | ((uint32_t)t->day << 16) |
+           ((uint32_t)t->hour << 11) | ((uint32_t)t->min << 5) | ((uint32_t)t->sec >> 1);
+}
+
+uint64_t zvp_share_zip_packed_size(uint64_t size)
+{
+    uint64_t blocks = (size + ZVP_ZIP_BLOCK - 1u) / ZVP_ZIP_BLOCK;
+    return size + 5u * (blocks ? blocks : 1u);
+}
+
+size_t zvp_share_zip_block_header(uint32_t len, bool last, uint8_t out[5])
+{
+    out[0] = last ? 1u : 0u;
+    wr16(wr16(out + 1, len), ~len);
+    return 5u;
+}
+
+/* Fields shared by the local and central headers, from "version needed" to the time stamp. */
+static uint8_t *zip_common(uint8_t *p, const zvp_zip_entry_t *e)
+{
+    p = wr16(p, 20u);
+    p = wr16(p, 0x0808u);   /* sizes and CRC follow the data; UTF-8 name */
+    p = wr16(p, 8u);
+    return wr32(p, e->dos_time);
+}
+
+size_t zvp_share_zip_local(const zvp_zip_entry_t *e, uint8_t *out, size_t cap)
+{
+    size_t nl = strnlen(e->name, sizeof(e->name));
+    if (cap < 30u + nl) return 0u;
+    uint8_t *p = zip_common(wr32(out, 0x04034B50u), e);
+    memset(p, 0, 12u);
+    p = wr16(wr16(p + 12, (uint32_t)nl), 0u);
+    memcpy(p, e->name, nl);
+    return 30u + nl;
+}
+
+size_t zvp_share_zip_descriptor(const zvp_zip_entry_t *e, uint8_t out[16])
+{
+    wr32(wr32(wr32(wr32(out, 0x08074B50u), e->crc), (uint32_t)zvp_share_zip_packed_size(e->size)), e->size);
+    return 16u;
+}
+
+size_t zvp_share_zip_central(const zvp_zip_entry_t *e, uint8_t *out, size_t cap)
+{
+    size_t nl = strnlen(e->name, sizeof(e->name));
+    if (cap < 46u + nl) return 0u;
+    uint8_t *p = zip_common(wr16(wr32(out, 0x02014B50u), 20u), e);
+    p = wr32(p, e->crc);
+    p = wr32(p, (uint32_t)zvp_share_zip_packed_size(e->size));
+    p = wr32(p, e->size);
+    p = wr16(p, (uint32_t)nl);
+    memset(p, 0, 12u);
+    p = wr32(p + 12, e->offset);
+    memcpy(p, e->name, nl);
+    return 46u + nl;
+}
+
+size_t zvp_share_zip_end(uint32_t count, uint32_t cd_size, uint32_t cd_off, uint8_t out[22])
+{
+    uint8_t *p = wr32(wr32(out, 0x06054B50u), 0u);
+    p = wr16(wr16(p, count), count);
+    wr16(wr32(wr32(p, cd_size), cd_off), 0u);
+    return 22u;
+}
+
 static int hex_val(char c)
 {
     if (c >= '0' && c <= '9') return c - '0';

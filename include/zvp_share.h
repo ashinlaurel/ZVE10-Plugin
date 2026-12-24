@@ -241,6 +241,28 @@ bool zvp_share_extract_thumb_range(const uint8_t *hdr, size_t hdr_len,
                                    zvp_share_media_kind_t kind,
                                    uint32_t *out_offset, uint32_t *out_len);
 
+/* Larger embedded preview (JPEG: MPF APP2 image; ARW: IFD0/SubIFD JPEG), at most max_len bytes. */
+bool zvp_share_extract_preview_range(const uint8_t *hdr, size_t hdr_len,
+                                     zvp_share_media_kind_t kind,
+                                     uint64_t file_size, uint32_t max_len,
+                                     uint32_t *out_offset, uint32_t *out_len);
+
+/* Streaming ZIP for multi-file downloads. Entries use deflate "stored" blocks, so sizes are known
+ * up front, the CRC can follow the data, and streaming unzip apps can still find each file's end. */
+#define ZVP_ZIP_BLOCK 32768u
+typedef struct zvp_zip_entry {
+    char     name[56];
+    uint32_t size, crc, offset, dos_time;   /* dos_time: date << 16 | time */
+} zvp_zip_entry_t;
+uint32_t zvp_share_crc32_update(uint32_t crc, const uint8_t *p, size_t n);
+uint32_t zvp_share_zip_dos_time(const zvp_share_media_item_t *t);
+uint64_t zvp_share_zip_packed_size(uint64_t size);
+size_t   zvp_share_zip_block_header(uint32_t len, bool last, uint8_t out[5]);
+size_t   zvp_share_zip_local(const zvp_zip_entry_t *e, uint8_t *out, size_t cap);
+size_t   zvp_share_zip_descriptor(const zvp_zip_entry_t *e, uint8_t out[16]);
+size_t   zvp_share_zip_central(const zvp_zip_entry_t *e, uint8_t *out, size_t cap);
+size_t   zvp_share_zip_end(uint32_t count, uint32_t cd_size, uint32_t cd_off, uint8_t out[22]);
+
 size_t zvp_share_url_decode(const char *src, size_t src_len, char *dst, size_t cap);
 bool   zvp_share_parse_range(const char *range_hdr, uint64_t total_size,
                              uint64_t *out_start, uint64_t *out_end);
