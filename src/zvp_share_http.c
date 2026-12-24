@@ -767,6 +767,14 @@ static pthread_mutex_t s_zip_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { uint64_t id; uint32_t seq; size_t len; char *list; } s_zip[ZVP_ZIP_SLOTS];
 static uint32_t s_zip_seq = 0u;
 
+/* Not strtoull: newer toolchains bind it to GLIBC_2.38, which the camera's libc lacks. */
+static uint64_t zip_parse_id(const char *s)
+{
+    uint64_t v = 0u;
+    for (; *s >= '0' && *s <= '9'; ++s) v = v * 10u + (uint64_t)(*s - '0');
+    return (*s == '\0') ? v : 0u;
+}
+
 static bool zip_list_append(uint64_t id, const char *body, size_t len)
 {
     if (id == 0u || len == 0u) return false;
@@ -878,7 +886,7 @@ static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query,
 {
     char ids[24] = { 0 };
     (void)extract_query_param(query, "id", ids, sizeof(ids));
-    char *list = zip_list_copy(strtoull(ids, NULL, 10));
+    char *list = zip_list_copy(zip_parse_id(ids));
     uint32_t lines = 0u;
     for (const char *c = list; c && *c; ++c) lines += (*c == '\n');
     if (lines > ZVP_ZIP_MAX_FILES) lines = ZVP_ZIP_MAX_FILES;
@@ -1142,7 +1150,7 @@ static bool dispatch_one_request(int cfd, zvp_share_ctx_t *ctx, uint8_t *io_buf,
         char ids[24] = { 0 };
         (void)extract_query_param(query, "id", ids, sizeof(ids));
         /* Never accept a list that was cut off by the request buffer. */
-        bool added = body_have == content_len && zip_list_append(strtoull(ids, NULL, 10), body, body_have);
+        bool added = body_have == content_len && zip_list_append(zip_parse_id(ids), body, body_have);
         const char *js = added ? "{\"ok\":true}" : "{\"ok\":false}";
         cont = send_simple_resp(cfd, 200, "OK", "application/json", js, strlen(js), NULL,
                                 keep_alive && body_have == content_len, false);
