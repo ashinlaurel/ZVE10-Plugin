@@ -22,6 +22,10 @@ ZVP_SHARE_WEB_TEXT("<title>Sony ZV-E10 无线快传</title>", "<title>Sony ZV-E1
 ".brand{white-space:nowrap;font-size:16px;font-weight:700;letter-spacing:.3px;}.brand span{color:var(--ac);}"
 ".tabs{display:flex;gap:6px;}.tab{border:1px solid var(--bd);background:var(--card);color:var(--fg);padding:0 13px;min-height:38px;border-radius:19px;font-size:14px;cursor:pointer;}"
 ".tab.on{background:var(--fg);color:#000;border-color:var(--fg);font-weight:600;}"
+".cam{display:flex;align-items:center;flex-wrap:wrap;gap:0 14px;padding:2px 14px;border-bottom:1px solid var(--bd);font-size:13px;font-variant-numeric:tabular-nums;}.cam[hidden],.cam [hidden]{display:none;}"
+".cam>*{display:flex;align-items:center;gap:6px;flex:none;max-width:100%;min-height:40px;white-space:nowrap;}.cam .ic{width:18px;height:18px;flex:none;}"
+".cam .low{margin:7px 0;min-height:26px;background:#fff;color:#000;font-weight:700;padding:3px 8px;border-radius:6px;}"
+".cam button{flex:0 1 auto;min-width:0;margin-left:auto;padding:0;border:0;background:none;color:var(--fg);cursor:pointer;}.cam button b{overflow:hidden;text-overflow:ellipsis;font-weight:600;}"
 ".bar{padding:12px 0 10px;}"
 "select{-webkit-appearance:none;appearance:none;background:var(--card) url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='2.5'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E\") no-repeat right 10px center/16px;}"
 ".tools{display:flex;gap:8px;padding:0 14px 6px;flex-wrap:wrap;align-items:center;}.tools>i{flex:1;}"
@@ -96,6 +100,13 @@ ZVP_SHARE_WEB_TEXT("<div class='tabs'><button class='tab on' id='t-gal' onclick=
 ZVP_SHARE_WEB_TEXT("<button class='tab' id='t-look' onclick='swTab(2)'>滤镜</button>", "<button class='tab' id='t-look' onclick='swTab(2)'>Filters</button>")
 #endif
 ZVP_SHARE_WEB_TEXT("<button class='tab' id='t-cfg' onclick='swTab(1)'>配网 / FTP</button></div></header>", "<button class='tab' id='t-cfg' onclick='swTab(1)'>Setup</button></div></header>")
+#if ZVP_FEAT_LUT
+ZVP_SHARE_WEB_TEXT("<div class='cam' id='cam' role='group' aria-label='相机状态' hidden>", "<div class='cam' id='cam' role='group' aria-label='Camera status' hidden>")
+"<span id='cam-r'></span>"
+"<span id='cam-b'><svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><path d='M3 7h15v10H3zM21 10.5v3'/><path id='cam-l' stroke='none' fill='currentColor' d=''/></svg><span id='cam-bt'></span></span>"
+"<span id='cam-c'><svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><path d='M6 3h8l4 4v14H6zM9.5 6.5v3M13 6.5v3'/></svg><span id='cam-ct'></span></span>"
+"<button id='cam-f' onclick='swTab(2)'><svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><circle cx='9' cy='12' r='6'/><circle cx='15' cy='12' r='6'/></svg><b id='cam-ft'></b></button></div>"
+#endif
 "<div id='v-gal'>"
 "<div class='bar'><div class='chips'>"
 ZVP_SHARE_WEB_TEXT("<button class='chip on' onclick=\"setF('all',this)\" id='c-all'>全部</button>", "<button class='chip on' onclick=\"setF('all',this)\" id='c-all'>All</button>")
@@ -190,7 +201,22 @@ ZVP_SHARE_WEB_TEXT("document.getElementById('mod-fav').textContent=favs[fKey(cur
 "function swTab(n){['gal','cfg','look'].forEach(function(k,i){var b=document.getElementById('t-'+k);if(b)b.className='tab'+(i===n?' on':'');});"
 "document.getElementById('v-gal').style.display=n===0?'block':'none';document.getElementById('v-cfg').className='panel'+(n===1?' on':'');document.getElementById('lk').style.display=n===2?'block':'none';"
 "if(n===0)renderSel();else document.getElementById('dock').className='dock';"
-"if(n===1){loadCfg();pollFtp();}if(n===2)looks();else if(window.ZvpLooks)ZvpLooks.hide();}"
+"if(n===1){loadCfg();pollFtp();}if(n===2)looks();else if(window.ZvpLooks)ZvpLooks.hide();if(window.camTick){document.getElementById('cam-f').hidden=n===2;camTick();}}"
+#if ZVP_FEAT_LUT
+/* Status line. Words and shapes, never colour alone. */
+"var camBusy=0,camBad=0,camTmr=null;function camSet(id,on,t,low){var e=document.getElementById(id);e.hidden=!on;e.className=low?'low':'';if(t!==null)document.getElementById(id==='cam-r'?id:id+'t').textContent=t;}"
+"function camGb(m){return m>=10240?Math.floor(m/1024)+' GB':m>=1024?(Math.floor(m/102.4)/10).toFixed(1)+' GB':m+' MB';}"
+"function camTick(){if(camBusy||document.hidden)return;camBusy=1;var c=new AbortController(),k=setTimeout(function(){c.abort();},8000);"
+"fetch('/api/camera',{signal:c.signal}).then(function(r){if(r.status===404){clearInterval(camTmr);return null;}camBad=0;return r.ok?r.json():null;}).then(function(s){if(s)camShow(s);}).catch(function(){if(++camBad>1)camLost();}).then(function(){clearTimeout(k);camBusy=0;});}"
+"function camShow(s){document.getElementById('cam').hidden=false;document.getElementById('cam-f').hidden=document.getElementById('lk').style.display!=='none';"
+ZVP_SHARE_WEB_TEXT("camSet('cam-r',s.rec,'● 录像中',1);", "camSet('cam-r',s.rec,'● Recording',1);")
+"var b=s.batt,l=b>=0&&b<=15&&!s.usb;document.getElementById('cam-l').setAttribute('d','M5 9h'+(11*Math.max(b,0)/100).toFixed(1)+'v6H5z');"
+ZVP_SHARE_WEB_TEXT("camSet('cam-b',b>=0,'电量 '+b+'%'+(s.usb?' · 外接供电':l?' · 电量低':''),l);", "camSet('cam-b',b>=0,b+'%'+(s.usb?' · USB power':l?' · low':''),l);")
+ZVP_SHARE_WEB_TEXT("var f=s.card===1&&s.free<2048;camSet('cam-c',s.card>=0,s.card?'剩余 '+camGb(s.free):'无存储卡',f||!s.card);", "var f=s.card===1&&s.free<2048;camSet('cam-c',s.card>=0,s.card?camGb(s.free)+(f?' left':' free'):'No card',f||!s.card);")
+ZVP_SHARE_WEB_TEXT("document.getElementById('cam-ft').textContent=s.look||'无滤镜';document.getElementById('cam-f').setAttribute('aria-label','当前滤镜：'+(s.look||'无')+'。打开滤镜页');}", "document.getElementById('cam-ft').textContent=s.look||'No filter';document.getElementById('cam-f').setAttribute('aria-label','Filter on the camera: '+(s.look||'none')+'. Open Filters');}")
+ZVP_SHARE_WEB_TEXT("function camLost(){document.getElementById('cam').hidden=false;camSet('cam-b',0,null,0);camSet('cam-c',0,null,0);camSet('cam-r',1,'相机没有响应，请检查 Wi-Fi',1);document.getElementById('cam-f').hidden=true;}", "function camLost(){document.getElementById('cam').hidden=false;camSet('cam-b',0,null,0);camSet('cam-c',0,null,0);camSet('cam-r',1,'Camera not responding. Check Wi-Fi',1);document.getElementById('cam-f').hidden=true;}")
+"camTmr=setInterval(camTick,15000);document.addEventListener('visibilitychange',camTick);camTick();"
+#endif
 /* web/looks.js is only fetched when the tab is first opened. */
 "var lkBusy=0;function looks(){var el=document.getElementById('lk');if(window.ZvpLooks)return ZvpLooks.show(el);if(lkBusy)return;lkBusy=1;var s=document.createElement('script');s.src='/looks.js';"
 "s.onload=function(){lkBusy=0;if(el.style.display!=='none')ZvpLooks.show(el);};"

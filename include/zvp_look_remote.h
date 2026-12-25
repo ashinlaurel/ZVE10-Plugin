@@ -33,6 +33,7 @@ typedef enum {
     ZVP_LR_SETS,       /* built-in sets and sets on the card */
     ZVP_LR_PACKETS,    /* colour data for sample pictures (binary) */
     ZVP_LR_READ_SET,   /* the file of a set on the card (binary) */
+    ZVP_LR_CAMERA,     /* status line: battery, recording, filter name */
     ZVP_LR_CHANGES,    /* ---- the ones below change something ---- */
     ZVP_LR_SELECT = ZVP_LR_CHANGES,
     ZVP_LR_FAVORITE,
@@ -70,6 +71,9 @@ typedef struct zvp_lr_ops {
     char (*card)(void *user);                        /* drive letter, 0 = no card */
     int  (*write_file)(void *user, const char *dir, const char *path, const void *buf, size_t len);
     int  (*remove_file)(void *user, const char *path);
+    /* Status line; NULL = not known. pct stays -1 when the camera does not say. */
+    void (*power)(void *user, int *pct, bool *usb_power);
+    bool (*recording)(void *user);
 } zvp_lr_ops_t;
 
 /* UI thread */

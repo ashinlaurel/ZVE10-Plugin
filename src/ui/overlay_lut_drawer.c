@@ -87,6 +87,7 @@ typedef struct zvp_lut_drawer_ctx {
     bool              sd_mode;
     uint8_t           sd_count;
     bool              sd_has_card_files;
+    uint64_t          sd_scan_at_ms;  /* card list still to be read; 0 = no */
     zvp_lut_sd_item_t sd_items[ZVP_LUT_SD_MAX_ITEMS];
 
     bool              top_expanded;
@@ -114,6 +115,11 @@ typedef struct zvp_lut_drawer_ctx {
     zvp_lut_param_t   drag_pending_param;
     uint32_t          drag_pending_sel;
     uint64_t          drag_last_commit_ms;
+
+    /* film when the drawer was opened, for Up = cancel */
+    uint32_t          open_sel;
+    bool              open_fav;
+    char              open_id[ZVP_LUT_NAME_BYTES];
 } zvp_lut_drawer_ctx_t;
 
 static zvp_lut_drawer_ctx_t s_drw;
@@ -398,16 +404,29 @@ static const char *cat_long_label(uint8_t cat)
     return zvp_ui_lut_category_label(cat);
 }
 
-/* The next group that has films in it; the same one when there is no other. */
-static uint8_t cat_step(const zvp_lut_ctx_t *lut, uint8_t from, int dir)
+/* Stops of the top dial: the groups that have films in them, then the list of sets,
+ * which is always there. */
+#define ZVP_DRW_STOP_SD ((uint8_t)ZVP_LUT_CAT_COUNT)
+#define ZVP_DRW_SD_REST_MS 250u
+
+static uint8_t cur_stop(void)
 {
-    const uint32_t n = ZVP_LUT_CAT_COUNT;
-    uint32_t cat = from < n ? from : (uint32_t)ZVP_LUT_CAT_SONY;
-    for (uint32_t i = 0u; i < n; ++i) {
-        cat = (cat + (dir > 0 ? 1u : n - 1u)) % n;
-        if (!zvp_lut_grid_cat_empty(lut, (uint8_t)cat)) break;
-    }
-    return (uint8_t)cat;
+    return s_drw.sd_mode ? ZVP_DRW_STOP_SD : s_drw.cat;
+}
+
+static uint8_t stop_step(const zvp_lut_ctx_t *lut, uint8_t from, int dir)
+{
+    const uint32_t n = (uint32_t)ZVP_DRW_STOP_SD + 1u;
+    uint32_t at = from < n ? from : (uint32_t)ZVP_LUT_CAT_SONY;
+    do {
+        at = (at + (dir > 0 ? 1u : n - 1u)) % n;
+    } while (at != ZVP_DRW_STOP_SD && zvp_lut_grid_cat_empty(lut, (uint8_t)at));
+    return (uint8_t)at;
+}
+
+static const char *stop_label(uint8_t stop)
+{
+    return stop == ZVP_DRW_STOP_SD ? "SD" : zvp_ui_lut_category_label(stop);
 }
 
 /* Name at its own width, so the white bar covers no more scene than it must. */
@@ -646,7 +665,7 @@ void zvp_ui_lut_drawer_close(zvp_runtime_t *rt, const char *src)
     close_drawer(rt, src);
 }
 
-void zvp_ui_lut_drawer_set_list(uint8_t cat)
+static void set_list(uint8_t cat)
 {
     if (cat >= ZVP_LUT_CAT_COUNT) return;
     s_drw.sd_mode = false;
@@ -699,6 +718,7 @@ static void enter_sd_mode(zvp_runtime_t *rt, const char *src)
         }
     }
     s_drw.sd_mode = true;
+    s_drw.sd_scan_at_ms = 0u;
     s_drw.top_expanded = false;
     s_drw.ruler_open = false;
     zvp_logf("[lut] drawer SD mode src=%s rc=%d cnt=%u", src ? src : "?", rc, (unsigned)s_drw.sd_count);
@@ -706,6 +726,19 @@ static void enter_sd_mode(zvp_runtime_t *rt, const char *src)
     if (sd_visible_rows() > 0u && s_drw.row_btns[0]) {
         zvp_ui_set_focus_obj(&rt->ui, s_drw.row_btns[0]);
     }
+}
+
+/* The dial may only be passing through: show the page now, read the card once it rests. */
+static void show_sd_soon(zvp_runtime_t *rt)
+{
+    s_drw.sd_count = 0u;
+    s_drw.sd_has_card_files = false;
+    s_drw.sd_scan_at_ms = zvp_monotonic_ms() + ZVP_DRW_SD_REST_MS;
+    s_drw.sd_mode = true;
+    s_drw.top_expanded = false;
+    s_drw.ruler_open = false;
+    zvp_ui_sync_overlay(&rt->ui);
+    zvp_ui_set_focus_obj(&rt->ui, s_drw.row_btns[0]);
 }
 
 static void activate_sd_row(zvp_runtime_t *rt, uint32_t row_idx, const char *src)
@@ -1296,17 +1329,12 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
         s_drw.fine_btns[i] = tile;
     }
 
-    zvp_ui_lut_grid_build(scr);
+    zvp_ui_quick_build(scr);
     zvp_ui_overlay_lut_drawer_sync(ui, zvp_runtime_get(), false);
 }
 
-void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
+static void show_current(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
-    if (!ui || !rt) return;
-    if (zvp_ui_lut_grid_active()) {
-        zvp_ui_lut_grid_on_open(ui, rt);
-        return;
-    }
     s_drw.sd_mode = false;
     s_drw.top_expanded = false;
     s_drw.ruler_open = false;
@@ -1334,11 +1362,26 @@ void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
     }
 }
 
+/* Also after another set was loaded: there is no way back to the old one. */
+void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
+{
+    if (!ui || !rt) return;
+    if (zvp_ui_quick_active()) {
+        zvp_ui_quick_refresh(ui, rt);
+        return;
+    }
+    s_drw.open_sel = rt->lut.active_sel < rt->lut.num_slots ? rt->lut.active_sel : 0u;
+    s_drw.open_fav = rt->lut.browse_fav;
+    snprintf(s_drw.open_id, sizeof(s_drw.open_id), "%s",
+             s_drw.open_sel > 0u ? rt->lut.look_ids[s_drw.open_sel] : "");
+    show_current(ui, rt);
+}
+
 void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
     if (!ui || !rt || !s_drw.top_bar) return;
-    if (zvp_ui_lut_grid_active()) {
-        zvp_ui_lut_grid_refresh(ui, rt);
+    if (zvp_ui_quick_active()) {
+        zvp_ui_quick_refresh(ui, rt);
         return;
     }
 
@@ -1382,9 +1425,9 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
         }
         zvp_ui_set_label_if_changed(s_drw.lbl_top_cat, buf);
         set_obj_hidden(s_drw.ind_top_cat, false);
-        snprintf(buf, sizeof(buf), "< %s", zvp_ui_lut_category_label(cat_step(&rt->lut, s_drw.cat, -1)));
+        snprintf(buf, sizeof(buf), "< %s", stop_label(stop_step(&rt->lut, cur_stop(), -1)));
         zvp_ui_set_label_if_changed(lv_obj_get_child(s_drw.btn_top_prev, 0), buf);
-        snprintf(buf, sizeof(buf), "%s >", zvp_ui_lut_category_label(cat_step(&rt->lut, s_drw.cat, 1)));
+        snprintf(buf, sizeof(buf), "%s >", stop_label(stop_step(&rt->lut, cur_stop(), 1)));
         zvp_ui_set_label_if_changed(lv_obj_get_child(s_drw.btn_top_next, 0), buf);
     }
 
@@ -1411,7 +1454,10 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
             set_obj_hidden(row, false);
             char row_buf[80], badge_buf[16], line[104];
             bool is_cur = false;
-            if (!s_drw.sd_has_card_files && r == 0u) {
+            if (s_drw.sd_scan_at_ms != 0u) {
+                snprintf(row_buf, sizeof(row_buf), "%s", ZVP_TR("扫描SD", "Reading card", "Quét SD", "SD読込", "สแกน SD", "Pindai SD"));
+                snprintf(badge_buf, sizeof(badge_buf), "...");
+            } else if (!s_drw.sd_has_card_files && r == 0u) {
                 snprintf(row_buf, sizeof(row_buf), "%s", ZVP_TR("无SD包", "No SD", "Thiếu thẻ", "SDなし", "ไม่มี SD", "No SD"));
                 snprintf(badge_buf, sizeof(badge_buf), "%s", ZVP_TR("重扫", "Scan", "Quét", "再スキャン", "สแกน", "Pindai"));
             } else {
@@ -1510,12 +1556,12 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
 {
     if (!ui || !rt || !s_drw.top_bar) return;
 
-    const bool grid = open && zvp_ui_lut_grid_active();
-    zvp_ui_lut_grid_sync(ui, rt, grid);
+    const bool quick = open && zvp_ui_quick_active();
+    zvp_ui_quick_sync(ui, rt, quick);
     if (!open && !rt->input.lut_drawer_open) {
-        zvp_ui_lut_grid_request(false); /* the next opening is the drawer unless asked again */
+        zvp_ui_quick_request(false); /* the next opening is the drawer unless asked again */
     }
-    if (!open || grid) {
+    if (!open || quick) {
         if (s_drw.drag_preview_pending) {
             (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), true);
         }
@@ -1566,8 +1612,9 @@ static void focus_list_row_from_edge(zvp_ui_t *ui, zvp_runtime_t *rt,
     zvp_ui_sync_overlay(ui);
 }
 
-/* ---- drawer keys: Up/Down = film, top dial = group, wheel = setting,
- * Left/Right = value while a setting is open, Centre = done ---------------- */
+/* ---- drawer keys: top dial = group, wheel = film, Down = settings, Up = cancel,
+ * Centre = keep. In the settings Left/Right = setting, wheel = value, Up or
+ * Centre = back to the films. ---------------------------------------------- */
 
 /* Another group, from anywhere. Lands on the film in use if it is in there, else
  * on the one last used there, else on the first. */
@@ -1576,10 +1623,13 @@ static void step_category(zvp_ui_t *ui, zvp_runtime_t *rt, int dir)
     if (!s_drw.sd_mode && s_drw.cat < ZVP_LUT_CAT_COUNT && find_row_for_slot(rt->lut.active_sel) >= 0) {
         s_drw.last_in_cat[s_drw.cat] = (uint8_t)rt->lut.active_sel;
     }
-    const uint8_t cat = cat_step(&rt->lut, s_drw.cat, dir);
-    if (zvp_lut_grid_cat_empty(&rt->lut, cat)) return; /* no films at all */
+    const uint8_t cat = stop_step(&rt->lut, cur_stop(), dir);
+    if (cat == ZVP_DRW_STOP_SD) {
+        if (!s_drw.sd_mode) show_sd_soon(rt); /* else there are no films at all */
+        return;
+    }
     s_drw.top_expanded = false;
-    zvp_ui_lut_drawer_set_list(cat);
+    set_list(cat);
     rebuild_visible_rows(&rt->lut);
     int row = find_row_for_slot(rt->lut.active_sel);
     if (row < 0) row = find_row_for_slot(s_drw.last_in_cat[cat]);
@@ -1597,42 +1647,97 @@ static void step_category(zvp_ui_t *ui, zvp_runtime_t *rt, int dir)
     }
 }
 
-/* The wheel opens the settings, then walks through them. "Reset" comes after the
- * last one when there is something to reset. */
+/* The wheel in the list, from anywhere and round the ends: the films, then "Off".
+ * In the list of sets it only moves the focus, and there is no "Off". */
+static void step_row(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t vis, int dir)
+{
+    const bool sd = s_drw.sd_mode;
+    const int films = (!sd && s_drw.row_slots[0] == 0xFFu) ? 0 : (int)vis;
+    const int n = films + (sd ? 0 : 1);
+    if (n == 0) return;
+    int at = -1;
+    for (int r = 0; r < films; r++) {
+        if (ui->focused_obj == s_drw.row_btns[r]) at = r;
+    }
+    if (at < 0 && !sd) {
+        if (ui->focused_obj == s_drw.btn_off) at = films;
+        else if (ui->focused_obj != s_drw.btn_top_cat) at = find_row_for_slot(rt->lut.active_sel);
+    }
+    at = at < 0 ? (dir > 0 ? 0 : n - 1) : (at + dir + n) % n;
+    s_drw.top_expanded = false;
+    zvp_ui_set_focus_obj(ui, at < films ? s_drw.row_btns[at] : s_drw.btn_off);
+    if (sd) {
+        zvp_ui_sync_overlay(ui);
+    } else {
+        zvp_ui_lut_trigger_preview_slot(rt, at < films ? s_drw.row_slots[at] : 0u, false, "drawer_wheel");
+    }
+}
+
+/* Left/Right walk through the open settings. "Reset" comes after the last one when
+ * there is something to reset. */
 static void step_setting(zvp_ui_t *ui, zvp_runtime_t *rt, int dir)
 {
     if ((uint32_t)s_drw.fine_param >= ZVP_DRW_FINE_COUNT) s_drw.fine_param = ZVP_LUT_PARAM_STRENGTH;
     s_drw.top_expanded = false;
-    lv_obj_t *target = s_drw.fine_btns[s_drw.fine_param];
-    if (s_drw.ruler_open) {
-        const bool can_reset = zvp_lut_slot_is_modified(&rt->lut, rt->lut.active_sel);
-        const int last = ZVP_DRW_FINE_COUNT - 1;
-        int i = (int)s_drw.fine_param;
-        if (ui->focused_obj == s_drw.btn_group_rst) {
-            i = dir > 0 ? 0 : last;
-        } else if (dir > 0 ? i == last : i == 0) {
-            i = can_reset ? -1 : (dir > 0 ? 0 : last);
-        } else {
-            i += dir;
-        }
-        if (i >= 0) s_drw.fine_param = (zvp_lut_param_t)i;
-        target = i >= 0 ? s_drw.fine_btns[i] : s_drw.btn_group_rst;
+    const bool can_reset = zvp_lut_slot_is_modified(&rt->lut, rt->lut.active_sel);
+    const int last = ZVP_DRW_FINE_COUNT - 1;
+    int i = (int)s_drw.fine_param;
+    if (ui->focused_obj == s_drw.btn_group_rst) {
+        i = dir > 0 ? 0 : last;
+    } else if (dir > 0 ? i == last : i == 0) {
+        i = can_reset ? -1 : (dir > 0 ? 0 : last);
+    } else {
+        i += dir;
     }
-    s_drw.ruler_open = true;
-    zvp_ui_set_focus_obj(ui, target);
+    if (i >= 0) s_drw.fine_param = (zvp_lut_param_t)i;
+    zvp_ui_set_focus_obj(ui, i >= 0 ? s_drw.fine_btns[i] : s_drw.btn_group_rst);
     zvp_ui_sync_overlay(ui);
 }
 
-/* Next film while a setting stays open. */
-static void step_filter_keep_focus(zvp_runtime_t *rt, int dir)
+/* The wheel is fast and every new value is worked out again for the picture, so it
+ * goes through the same brake as dragging the scale. */
+static void wheel_value(zvp_ui_t *ui, zvp_runtime_t *rt, int dir)
 {
-    if (s_drw.visible_count == 0u || s_drw.row_slots[0] == 0xFFu) return;
-    int row = find_row_for_slot(rt->lut.active_sel);
-    const int last = (int)s_drw.visible_count - 1;
-    row = row < 0 ? 0 : row + dir;
-    if (row < 0 || row > last) return;
-    zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[row], false, "drawer_setting_film");
-    lv_obj_scroll_to_view(s_drw.row_btns[row], LV_ANIM_OFF);
+    if (ui->focused_obj == s_drw.btn_group_rst) return;
+    int cur = 0, lo = 0, hi = 1, zero = 0;
+    bool bipolar = false;
+    if (zvp_lut_get_param_bounds(&rt->lut, s_drw.fine_param, &cur, &lo, &hi, &zero, &bipolar) != 0) return;
+    int val = (s_drw.drag_preview_pending ? s_drw.drag_pending_val : cur) + dir;
+    val = val < lo ? lo : (val > hi ? hi : val);
+    s_drw.drag_preview_pending = true;
+    s_drw.drag_pending_val = val;
+    s_drw.drag_pending_param = s_drw.fine_param;
+    s_drw.drag_pending_sel = rt->lut.active_sel;
+    (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), false);
+    zvp_ui_overlay_lut_drawer_refresh(ui, rt);
+}
+
+/* Up: back to the film from before, wherever it is now: removing a favourite of another
+ * set moves the ones after it. Changed settings stay, they belong to each film. */
+static void cancel_drawer(zvp_runtime_t *rt)
+{
+    uint32_t sel = s_drw.open_sel;
+    if (sel > 0u && (sel >= rt->lut.num_slots || strcmp(rt->lut.look_ids[sel], s_drw.open_id) != 0)) {
+        for (sel = rt->lut.num_slots - 1u; sel > 0u; sel--) {
+            if (strcmp(rt->lut.look_ids[sel], s_drw.open_id) == 0) break;
+        }
+        if (sel == 0u) sel = rt->lut.active_sel; /* gone: keep the one in use */
+    }
+    if (sel != rt->lut.active_sel) {
+        zvp_ui_lut_trigger_preview_slot(rt, sel, true, "drawer_cancel");
+    }
+    rt->lut.browse_fav = s_drw.open_fav && zvp_lut_is_favorite(&rt->lut, rt->lut.active_sel);
+    close_drawer(rt, "drawer_cancel");
+}
+
+/* Opens on the setting used last. */
+static void open_settings(zvp_ui_t *ui)
+{
+    if ((uint32_t)s_drw.fine_param >= ZVP_DRW_FINE_COUNT) s_drw.fine_param = ZVP_LUT_PARAM_STRENGTH;
+    s_drw.top_expanded = false;
+    s_drw.ruler_open = true;
+    zvp_ui_set_focus_obj(ui, s_drw.fine_btns[s_drw.fine_param]);
+    zvp_ui_sync_overlay(ui);
 }
 
 static void close_settings(zvp_ui_t *ui, zvp_runtime_t *rt)
@@ -1645,13 +1750,11 @@ static void close_settings(zvp_ui_t *ui, zvp_runtime_t *rt)
     zvp_ui_sync_overlay(ui);
 }
 
-/* REC held while the drawer or the full-screen picker is open. */
+/* REC held while the drawer is open. */
 void zvp_ui_lut_toggle_shown_favorite(zvp_runtime_t *rt)
 {
     if (!rt || !rt->input.lut_drawer_open || !rt->ui.built) return;
-    if (zvp_ui_lut_grid_active()) {
-        zvp_ui_lut_grid_toggle_favorite(&rt->ui, rt);
-    } else if (!s_drw.sd_mode) {
+    if (!zvp_ui_quick_active() && !s_drw.sd_mode) {
         toggle_cur_favorite(rt, rt->lut.active_sel, "rec_hold");
     }
 }
@@ -1661,8 +1764,12 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
     if (!ui || !rt || !rt->input.lut_drawer_open) {
         return false;
     }
-    if (zvp_ui_lut_grid_active()) {
-        return zvp_ui_lut_grid_on_key(ui, rt, act_mask);
+    if (zvp_ui_quick_active()) {
+        return zvp_ui_quick_on_key(ui, rt, act_mask);
+    }
+    if (s_drw.drag_preview_pending && (ZVP_ACT_IS_TOP_DIAL(act_mask) ||
+                                       !(act_mask & (ZVP_ACT_DIAL_NEXT | ZVP_ACT_DIAL_PREV)))) {
+        (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), true); /* before anything moves on */
     }
     lv_obj_t *cur = ui->focused_obj;
     rebuild_visible_rows(&rt->lut);
@@ -1675,13 +1782,34 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
             step_category(ui, rt, dir);
             return true;
         }
-        if (!s_drw.sd_mode) {
-            if (show_fine) step_setting(ui, rt, dir);
+        if (show_fine && s_drw.ruler_open) {
+            wheel_value(ui, rt, dir);
             return true;
         }
-        /* card list: the wheel walks through the files, below */
+        if (!s_drw.sd_mode || !s_drw.top_expanded) {
+            step_row(ui, rt, vis, dir);
+            return true;
+        }
     }
-    /* A setting is open but a touch moved the focus: Left/Right still change it. */
+    if (show_fine && s_drw.ruler_open) {
+        if (act_mask & (ZVP_ACT_NAV_LEFT | ZVP_ACT_NAV_RIGHT)) {
+            step_setting(ui, rt, (act_mask & ZVP_ACT_NAV_RIGHT) ? 1 : -1);
+            return true;
+        }
+        if (act_mask & ZVP_ACT_NAV_UP) {
+            close_settings(ui, rt);
+            return true;
+        }
+        if (act_mask & ZVP_ACT_NAV_DOWN) return true;
+    } else if (act_mask & ZVP_ACT_NAV_UP) {
+        cancel_drawer(rt);
+        return true;
+    } else if (!s_drw.top_expanded &&
+               (act_mask & (ZVP_ACT_NAV_DOWN | ZVP_ACT_NAV_LEFT | ZVP_ACT_NAV_RIGHT))) {
+        if ((act_mask & ZVP_ACT_NAV_DOWN) && show_fine) open_settings(ui);
+        return true; /* Left/Right are only used in the settings */
+    }
+    /* A setting is open but a touch moved the focus. */
     if (show_fine && s_drw.ruler_open && !s_drw.top_expanded && cur != s_drw.btn_group_rst &&
         cur != s_drw.btn_off && cur != s_drw.btn_top_cat && cur != s_drw.btn_top_fav) {
         zvp_ui_set_focus_obj(ui, s_drw.fine_btns[s_drw.fine_param]);
@@ -1690,12 +1818,8 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 
     /* 1. 顶部收起态：统一合并单键 btn_top_cat */
     if (!s_drw.top_expanded && (cur == s_drw.btn_top_cat || cur == s_drw.btn_top_fav)) {
-        if (act_mask & ZVP_ACT_NAV_LEFT) {
-            close_drawer(rt, "key_top_cat_left");
-        } else if (act_mask & (ZVP_ACT_NAV_RIGHT | ZVP_ACT_NAV_ENTER)) {
+        if (act_mask & ZVP_ACT_NAV_ENTER) {
             on_top_cat_clicked(NULL);
-        } else if (act_mask & ZVP_ACT_NAV_DOWN) {
-            focus_list_row_from_edge(ui, rt, 0u, vis, s_drw.btn_off, "drawer_top_down");
         }
         return true;
     }
@@ -1760,145 +1884,54 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
         }
     }
 
-    /* 2. 左侧滤镜列表 */
+    /* 2. Centre on whatever has the focus */
+    if (!(act_mask & ZVP_ACT_NAV_ENTER)) return true;
     for (uint32_t r = 0u; r < vis; r++) {
         if (cur != s_drw.row_btns[r]) continue;
-        if (act_mask & ZVP_ACT_NAV_LEFT) {
-            close_drawer(rt, "key_row_left");
-            return true;
-        }
         if (s_drw.sd_mode) {
-            if (act_mask & ZVP_ACT_NAV_UP) {
-                zvp_ui_set_focus_obj(ui, (r == 0u) ? s_drw.btn_top_cat : s_drw.row_btns[r - 1u]);
-            } else if (act_mask & ZVP_ACT_DIAL_PREV) {
-                zvp_ui_set_focus_obj(ui, s_drw.row_btns[(r + vis - 1u) % vis]);
-            } else if (act_mask & ZVP_ACT_NAV_DOWN) {
-                zvp_ui_set_focus_obj(ui, (r + 1u < vis) ? s_drw.row_btns[r + 1u] : s_drw.btn_off);
-            } else if (act_mask & ZVP_ACT_DIAL_NEXT) {
-                zvp_ui_set_focus_obj(ui, s_drw.row_btns[(r + 1u) % vis]);
-            } else if (act_mask & (ZVP_ACT_NAV_ENTER | ZVP_ACT_NAV_RIGHT)) {
-                activate_sd_row(rt, r, "key_sd_row");
-                return true;
-            }
-            zvp_ui_overlay_lut_drawer_refresh(ui, rt);
-            return true;
-        }
-        if (s_drw.row_slots[r] == 0xFFu) {
-            if (act_mask & ZVP_ACT_NAV_UP) zvp_ui_set_focus_obj(ui, s_drw.btn_top_cat);
-            else if (act_mask & ZVP_ACT_NAV_DOWN) zvp_ui_set_focus_obj(ui, s_drw.btn_off);
-            return true;
-        }
-        if (act_mask & ZVP_ACT_NAV_UP) {
-            if (r == 0u) {
-                zvp_ui_set_focus_obj(ui, s_drw.btn_top_cat);
-            } else {
-                zvp_ui_set_focus_obj(ui, s_drw.row_btns[r - 1u]);
-                zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[r - 1u], false, "drawer_up");
-            }
-        } else if (act_mask & ZVP_ACT_DIAL_PREV) {
-            uint32_t prev = (r + vis - 1u) % vis;
-            zvp_ui_set_focus_obj(ui, s_drw.row_btns[prev]);
-            zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[prev], false, "drawer_dial_prev");
-        } else if (act_mask & ZVP_ACT_NAV_DOWN) {
-            if (r + 1u < vis) {
-                zvp_ui_set_focus_obj(ui, s_drw.row_btns[r + 1u]);
-                zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[r + 1u], false, "drawer_down");
-            } else {
-                zvp_ui_set_focus_obj(ui, s_drw.btn_off);
-            }
-        } else if (act_mask & ZVP_ACT_DIAL_NEXT) {
-            uint32_t next = (r + 1u) % vis;
-            zvp_ui_set_focus_obj(ui, s_drw.row_btns[next]);
-            zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[next], false, "drawer_dial_next");
-        } else if (act_mask & ZVP_ACT_NAV_ENTER) {
-            uint32_t slot = s_drw.row_slots[r];
-            zvp_ui_lut_trigger_preview_slot(rt, slot, true, "drawer_ok_sel");
+            activate_sd_row(rt, r, "key_sd_row");
+        } else if (s_drw.row_slots[r] != 0xFFu) {
+            zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[r], true, "drawer_ok_sel");
             close_drawer(rt, "drawer_ok_sel");
-        } else if (act_mask & ZVP_ACT_NAV_RIGHT) {
-            if (rt->lut.active_sel != s_drw.row_slots[r]) {
-                zvp_ui_lut_trigger_preview_slot(rt, s_drw.row_slots[r], true, "drawer_right_apply");
-            }
-            if (rt->lut.active_sel > 0u) {
-                s_drw.ruler_open = true;
-                if ((uint32_t)s_drw.fine_param >= ZVP_DRW_FINE_COUNT) {
-                    s_drw.fine_param = ZVP_LUT_PARAM_STRENGTH;
-                }
-                zvp_ui_set_focus_obj(ui, s_drw.fine_btns[s_drw.fine_param]);
-                zvp_ui_sync_overlay(ui);
-            }
         }
         return true;
     }
-
-    /* 3. 左底独占键 [⊘ 原厂] */
     if (cur == s_drw.btn_off) {
-        if (act_mask & ZVP_ACT_NAV_LEFT) {
-            close_drawer(rt, "key_off_left");
-        } else if (act_mask & ZVP_ACT_NAV_UP) {
-            focus_list_row_from_edge(ui, rt, (vis > 0u) ? (vis - 1u) : 0u, vis, s_drw.btn_top_cat, "drawer_off_up");
-        } else if (act_mask & ZVP_ACT_NAV_RIGHT) {
-            if (show_fine) {
-                s_drw.ruler_open = true;
-                zvp_ui_set_focus_obj(ui, s_drw.fine_btns[s_drw.fine_param]);
-                zvp_ui_sync_overlay(ui);
-            }
-        } else if (act_mask & ZVP_ACT_NAV_ENTER) {
-            on_off_clicked(NULL);
-            close_drawer(rt, "drawer_ok_off");
-        }
+        on_off_clicked(NULL);
+        close_drawer(rt, "drawer_ok_off");
+        return true;
+    }
+    if (show_fine && s_drw.ruler_open) {
+        if (cur == s_drw.btn_group_rst) on_group_reset_clicked(NULL);
+        else close_settings(ui, rt);
         return true;
     }
 
-    /* 4. 底部 9 图标微调条与单点重置键 */
-    if (show_fine) {
-        if (cur == s_drw.btn_group_rst) {
-            if (act_mask & ZVP_ACT_NAV_ENTER) {
-                on_group_reset_clicked(NULL);
-            } else if (act_mask & ZVP_ACT_NAV_UP) {
-                step_filter_keep_focus(rt, -1);
-            } else if (act_mask & ZVP_ACT_NAV_DOWN) {
-                step_filter_keep_focus(rt, 1);
-            }
-            return true;
-        }
-        for (int i = 0; i < ZVP_DRW_FINE_COUNT; i++) {
-            if (cur != s_drw.fine_btns[i]) continue;
-            s_drw.fine_param = (zvp_lut_param_t)i;
-            if (act_mask & (ZVP_ACT_NAV_LEFT | ZVP_ACT_NAV_RIGHT)) {
-                if (!s_drw.ruler_open) {
-                    s_drw.ruler_open = true;
-                    zvp_ui_sync_overlay(ui);
-                }
-                step_fine_param(rt, (act_mask & ZVP_ACT_NAV_RIGHT) ? 1 : -1, "key_fine");
-            } else if (act_mask & ZVP_ACT_NAV_UP) {
-                step_filter_keep_focus(rt, -1);
-            } else if (act_mask & ZVP_ACT_NAV_DOWN) {
-                step_filter_keep_focus(rt, 1);
-            } else if (act_mask & ZVP_ACT_NAV_ENTER) {
-                close_settings(ui, rt);
-            }
-            return true;
-        }
-    }
-
-    zvp_ui_overlay_lut_drawer_on_open(ui, rt);
+    show_current(ui, rt);
     return true;
 }
 
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms)
 {
-    if (rt && rt->input.lut_drawer_open && zvp_ui_lut_grid_active()) {
-        zvp_ui_lut_grid_tick(rt);
+    if (rt && rt->input.lut_drawer_open && zvp_ui_quick_active()) {
+        zvp_ui_quick_tick(rt);
         return;
+    }
+    if (rt && rt->input.lut_drawer_open && s_drw.sd_mode && s_drw.sd_scan_at_ms != 0u &&
+        now_ms >= s_drw.sd_scan_at_ms) {
+        enter_sd_mode(rt, "dial_sd");
     }
     if (!rt || !rt->input.lut_drawer_open || !s_drw.drag_preview_pending) {
         return;
     }
-    (void)flush_drag_pending_preview(rt, now_ms, false);
+    if (flush_drag_pending_preview(rt, now_ms, false) && !s_drw.drag_active) {
+        zvp_ui_overlay_lut_drawer_refresh(&rt->ui, rt);
+    }
 }
 
 void zvp_ui_overlay_lut_drawer_reset_state(void)
 {
+    s_drw.sd_scan_at_ms = 0u;
     s_drw.sd_mode = false;
     s_drw.top_expanded = false;
     s_drw.ruler_open = false;

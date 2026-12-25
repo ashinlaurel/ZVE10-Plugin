@@ -1793,6 +1793,9 @@ static void *lr_test_thread(void *arg)
     return NULL;
 }
 
+static void lr_test_power(void *user, int *pct, bool *usb_power) { (void)user; *pct = 87; *usb_power = true; }
+static bool lr_test_recording(void *user) { (void)user; return true; }
+
 static void test_look_remote(void)
 {
     reset_mock_lut_hw_and_disk();
@@ -1803,7 +1806,7 @@ static void test_look_remote(void)
     assert(zvp_lut_boot_activate(&ctx) == 0);
     g_mock_lut_sd_disk_len = fav_test_make_set(g_mock_lut_sd_disk, 50u, "a\"b\\c");
     const zvp_lr_ops_t lops = { &ctx, lr_test_blocked, lr_test_select, lr_test_before, lr_test_after,
-                                NULL, NULL, NULL };
+                                NULL, NULL, NULL, NULL, NULL };
     static char out[128u * 1024u];
     zvp_lr_req_t r;
 #define LR(o) (memset(&r, 0, sizeof(r)), r.op = (o), r.out = out, r.cap = sizeof(out))
@@ -1816,6 +1819,22 @@ static void test_look_remote(void)
     r.cap = 200u;
     zvp_lr_run(&ctx, &lops, &r);
     assert(r.len == 0u);
+
+    /* status line: before and after the camera can tell */
+    LR(ZVP_LR_CAMERA);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strcmp(out, "{\"ok\":true,\"batt\":-1,\"usb\":0,\"rec\":0,\"look\":\"\"}") == 0 && r.len == strlen(out));
+    r.cap = 20u;
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(r.len == 0u);
+    r.cap = sizeof(out);
+    zvp_lr_ops_t cops = lops;
+    cops.power = lr_test_power;
+    cops.recording = lr_test_recording;
+    ctx.bundle_ready = false; /* no filters loaded: still answers */
+    zvp_lr_run(&ctx, &cops, &r);
+    ctx.bundle_ready = true;
+    assert(strstr(out, "\"batt\":87,\"usb\":1,\"rec\":1,\"look\":\"\"}"));
 
     LR(ZVP_LR_SELECT);
     LR_ID("fuji-nc");
@@ -1924,7 +1943,7 @@ static void test_look_remote_files(void)
     zvp_lut_init(&ctx, &ops);
     assert(zvp_lut_boot_activate(&ctx) == 0);
     const zvp_lr_ops_t lops = { &ctx, lr_test_blocked, lr_test_select, lr_test_before, lr_test_after,
-                                card_drive, card_write, card_remove };
+                                card_drive, card_write, card_remove, NULL, NULL };
     static uint8_t a[ZVP_LUT_BUNDLE_MAX_BYTES], b[ZVP_LUT_BUNDLE_MAX_BYTES];
     size_t la = fav_test_make_set(a, 5u, "one");
     const size_t lb = fav_test_make_set(b, 5u, "two"); /* same size as a */
@@ -11459,14 +11478,7 @@ static void test_lut_grid(void)
     memset(&lut, 0, sizeof(lut));
     lut.initialized = true;
     lut.num_slots = 1u;
-    zvp_lut_grid_t g;
-    zvp_lut_grid_open(&g, &lut); /* no films at all: only "no filter" */
-    zvp_lut_grid_move(&g, 1, 0);
-    zvp_lut_grid_move(&g, 0, 1);
-    zvp_lut_grid_step_cat(&g, &lut, 1);
-    zvp_lut_grid_scroll(&g, 3);
-    assert(g.count == 1u && g.cursor == 0u && g.top_row == 0u);
-    assert(zvp_lut_grid_tile_slot(&g, 0u) == 0 && zvp_lut_grid_tile_slot(&g, 1u) == -1);
+    for (uint32_t c = 0u; c < ZVP_LUT_CAT_COUNT; ++c) assert(zvp_lut_grid_cat_empty(&lut, (uint8_t)c));
 
     /* the two dials differ only while the drawer is open */
     zvp_input_state_t st;
@@ -11485,40 +11497,10 @@ static void test_lut_grid(void)
     for (uint32_t s = 1u; s < 22u; ++s) {
         snprintf(lut.look_ids[s], sizeof(lut.look_ids[s]), "%s-x%u", s < 19u ? "fuji" : "ricoh", (unsigned)s);
     }
-    lut.active_sel = 15u;
-    zvp_lut_grid_open(&g, &lut);
-    assert(g.cat == ZVP_LUT_CAT_FUJI && g.count == 19u && g.slots[g.cursor] == 15u);
-    assert(g.top_row == 1u && zvp_lut_grid_tile_slot(&g, 0u) == 4);
-    zvp_lut_grid_move(&g, 0, 1); /* row 4 has three tiles: 16 17 18 */
-    assert(g.slots[g.cursor] == 18u && g.top_row == 2u);
-    zvp_lut_grid_move(&g, 0, 1);
-    assert(g.slots[g.cursor] == 18u);
-    zvp_lut_grid_move(&g, 1, 0); /* past the end: back to "no filter" */
-    assert(g.cursor == 0u && g.top_row == 0u);
-    zvp_lut_grid_move(&g, 0, -1);
-    assert(g.cursor == 0u);
-    zvp_lut_grid_move(&g, -1, 0);
-    assert(g.slots[g.cursor] == 18u && g.top_row == 2u);
-    zvp_lut_grid_scroll(&g, -3);
-    assert(g.top_row == 0u && g.cursor / ZVP_LUT_GRID_COLS == 2u);
-    zvp_lut_grid_scroll(&g, 99);
-    assert(g.top_row == 2u && g.cursor < g.count);
-    zvp_lut_grid_step_cat(&g, &lut, 1); /* only Fuji and Ricoh have films */
-    assert(g.cat == ZVP_LUT_CAT_RICOH && g.count == 4u && g.cursor == 0u);
-    zvp_lut_grid_step_cat(&g, &lut, 1);
-    assert(g.cat == ZVP_LUT_CAT_FUJI && g.slots[g.cursor] == 15u);
+    assert(!zvp_lut_grid_cat_empty(&lut, ZVP_LUT_CAT_FUJI) && !zvp_lut_grid_cat_empty(&lut, ZVP_LUT_CAT_RICOH));
+    assert(zvp_lut_grid_cat_empty(&lut, ZVP_LUT_CAT_SONY) && zvp_lut_grid_cat_empty(&lut, ZVP_LUT_CAT_FAV));
     lut.favorite[20] = true;
-    lut.active_sel = 0u;
-    zvp_lut_grid_open(&g, &lut);
-    assert(g.cat == ZVP_LUT_CAT_FAV && g.count == 2u && g.slots[1] == 20u);
-    for (uint32_t i = 0u; i < 5000u; ++i) { /* cursor always on a visible tile */
-        const uint32_t k = (i * 2654435761u) >> 16;
-        if (k % 7u < 4u) zvp_lut_grid_move(&g, (int)(k % 3u) - 1, (int)(k / 3u % 3u) - 1);
-        else if (k % 7u < 6u) zvp_lut_grid_scroll(&g, (int)(k / 7u % 9u) - 4);
-        else zvp_lut_grid_step_cat(&g, &lut, (k & 8u) ? 1 : -1);
-        const uint32_t row = g.cursor / ZVP_LUT_GRID_COLS;
-        assert(g.cursor < g.count && row >= g.top_row && row < g.top_row + ZVP_LUT_GRID_ROWS);
-    }
+    assert(!zvp_lut_grid_cat_empty(&lut, ZVP_LUT_CAT_FAV));
 
     /* sample pictures use the same maths as the darkroom cube */
     static zvp_dr_base_t base;

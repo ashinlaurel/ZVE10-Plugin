@@ -422,7 +422,7 @@ if(NOT ZVP_BUILD_HOST_TESTS)
 
     set(ZVP_UI_FEATURE_SOURCES "")
     if(ZVP_EFF_FEAT_LUT)
-        list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/overlay_lut_drawer.c src/ui/overlay_lut_grid.c)
+        list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/overlay_lut_drawer.c src/ui/overlay_quick.c)
     endif()
     if(ZVP_EFF_FEAT_COLOR_CAL OR ZVP_EFF_FEAT_ASPECT OR ZVP_EFF_FEAT_POSE_GUIDE OR ZVP_EFF_FEAT_PALETTE OR ZVP_EFF_FEAT_PB_FOCUS)
         list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/page_color_cal.c)

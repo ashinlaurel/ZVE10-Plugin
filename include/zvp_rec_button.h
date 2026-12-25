@@ -34,7 +34,7 @@ typedef enum zvp_recbtn_action {
     ZVP_RECBTN_AWB_LOCK       = 5,
     ZVP_RECBTN_SAFETY_SHUTTER = 6,
     ZVP_RECBTN_POSE_GUIDE     = 7,
-    ZVP_RECBTN_FILTER_GRID    = 8,
+    ZVP_RECBTN_QUICK_PANEL    = 8, /* was the full-screen filter picker */
     ZVP_RECBTN_ACTION_COUNT   = 9
 } zvp_recbtn_action_t;
 

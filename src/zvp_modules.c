@@ -838,6 +838,23 @@ static int look_web_remove(void *user, const char *path)
     return zvp_hal_remove_sd_file(path);
 }
 
+/* The camera's own battery reading (model 7 / info 1 / key 0x10c) and where power
+ * comes from (model 0x84 / info 1 / key 0x101: 2 = external power). */
+static void look_web_power(void *user, int *pct, bool *usb_power)
+{
+    (void)user;
+    int v = -1;
+    if (zvp_hal_model_query_int(7, 1, 0x10cul, &v)) *pct = v;
+    v = 0;
+    *usb_power = zvp_hal_model_query_int(0x84, 1, 0x101ul, &v) && v >= 2;
+}
+
+static bool look_web_recording(void *user)
+{
+    (void)user;
+    return zvp_hal_is_movie_recording();
+}
+
 static void look_web_serve(zvp_runtime_t *rt)
 {
     if (!zvp_lr_pending()) return;
@@ -850,6 +867,8 @@ static void look_web_serve(zvp_runtime_t *rt)
         .card = look_web_card,
         .write_file = look_web_write,
         .remove_file = look_web_remove,
+        .power = look_web_power,
+        .recording = look_web_recording,
     };
     zvp_lr_serve(&rt->lut, &ops);
 }
@@ -1552,14 +1571,14 @@ static void recbtn_toggle_drawer(zvp_runtime_t *rt)
     zvp_runtime_handle_action_mask(ZVP_ACT_TOGGLE_LUT_DRAWER);
 }
 
-/* Closed: opens the picker. Drawer open: changes to the picker. Picker open: closes. */
-static void recbtn_toggle_grid(zvp_runtime_t *rt)
+/* Closed: opens the panel. Drawer open: changes to the panel. Panel open: closes. */
+static void recbtn_toggle_quick(zvp_runtime_t *rt)
 {
-    if (rt->input.lut_drawer_open && !zvp_ui_lut_grid_active()) {
+    if (rt->input.lut_drawer_open && !zvp_ui_quick_active()) {
         recbtn_toggle_drawer(rt);
     }
     if (!rt->input.lut_drawer_open) {
-        zvp_ui_lut_grid_request(true);
+        zvp_ui_quick_request(true);
     }
     recbtn_toggle_drawer(rt);
 }
@@ -1575,8 +1594,8 @@ static void recbtn_run_filter_action(zvp_runtime_t *rt, zvp_recbtn_action_t acti
         recbtn_toggle_drawer(rt);
         return;
     }
-    if (action == ZVP_RECBTN_FILTER_GRID) {
-        recbtn_toggle_grid(rt);
+    if (action == ZVP_RECBTN_QUICK_PANEL) {
+        recbtn_toggle_quick(rt);
         return;
     }
     uint32_t sel = 0u;
@@ -1618,6 +1637,10 @@ static void recbtn_run(zvp_runtime_t *rt, bool hold)
     recording = zvp_hal_is_movie_recording();
 #endif
 #if ZVP_FEAT_LUT
+    if (rt->input.lut_drawer_open && zvp_ui_quick_active()) { /* always the way out */
+        zvp_ui_lut_drawer_close(rt, "rec_button");
+        return;
+    }
     /* While filters are on screen, holding REC saves the shown one as a favourite. */
     if (hold && rt->rec_button.enabled && !recording && rt->input.lut_drawer_open) {
         zvp_ui_lut_toggle_shown_favorite(rt);
@@ -1632,7 +1655,7 @@ static void recbtn_run(zvp_runtime_t *rt, bool hold)
     case ZVP_RECBTN_NEXT_FAVORITE:
     case ZVP_RECBTN_PREV_FAVORITE:
     case ZVP_RECBTN_FILTER_DRAWER:
-    case ZVP_RECBTN_FILTER_GRID:
+    case ZVP_RECBTN_QUICK_PANEL:
     case ZVP_RECBTN_FILTER_TOGGLE:
         recbtn_run_filter_action(rt, action);
         break;

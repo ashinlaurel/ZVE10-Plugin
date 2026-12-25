@@ -2058,6 +2058,17 @@ static int fs_entry_cmp(const void *a, const void *b)
     return strcasecmp(ea->name, eb->name);
 }
 
+static int share_plat_card_free(uint32_t *out_mb)
+{
+    zvp_hal_fsys_io_lock();
+    int rc = 1; /* no card in A: */
+    if ((zvp_hal_get_mount_drives() & 1u) != 0u) {
+        rc = zvp_hal_fsys_get_free_mb(out_mb) == 0 ? 0 : -1;
+    }
+    zvp_hal_fsys_io_unlock();
+    return rc;
+}
+
 static int share_plat_list_dir(const char *dir_path,
                                zvp_share_fs_entry_t *out_items,
                                uint32_t max_items,
@@ -2272,6 +2283,7 @@ int zvp_bridge_init_share_ops(zvp_share_platform_ops_t *out_ops)
     out_ops->ftp_push_pending = zvp_share_ftp_push_pending;
     out_ops->scan_dcim     = share_plat_scan_dcim;
     out_ops->list_dir      = share_plat_list_dir;
+    out_ops->card_free     = share_plat_card_free;
     out_ops->open_ro       = share_plat_open_ro;
     out_ops->read_ro       = share_plat_read_ro;
     out_ops->seek_ro       = share_plat_seek_ro;

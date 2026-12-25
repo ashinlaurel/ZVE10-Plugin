@@ -91,6 +91,21 @@ static void put_state(const zvp_lut_ctx_t *lut, zvp_lr_req_t *r, const char *err
     put(r, "]}");
 }
 
+static void put_camera(const zvp_lut_ctx_t *lut, const zvp_lr_ops_t *ops, zvp_lr_req_t *r)
+{
+    char name[ZVP_LUT_NAME_BYTES] = "";
+    int pct = -1;
+    bool usb = false;
+    const uint32_t s = lut->bundle_ready && lut->active_sel < slot_count(lut) ? lut->active_sel : 0u;
+    if (s) zvp_lut_full_display_name(lut->look_ids[s], lut->look_names[s], name, sizeof(name));
+    if (ops->power) ops->power(ops->user, &pct, &usb);
+    if (pct < 0 || pct > 100) pct = -1;
+    put(r, "{\"ok\":true,\"batt\":%d,\"usb\":%d,\"rec\":%d,\"look\":", pct, usb ? 1 : 0,
+        ops->recording && ops->recording(ops->user) ? 1 : 0);
+    put_str(r, name, sizeof(name));
+    put(r, "}");
+}
+
 static void put_list(const zvp_lut_ctx_t *lut, zvp_lr_req_t *r)
 {
     char name[ZVP_LUT_NAME_BYTES];
@@ -358,7 +373,13 @@ void zvp_lr_run(zvp_lut_ctx_t *lut, const zvp_lr_ops_t *ops, zvp_lr_req_t *r)
 {
     if (!r) return;
     r->len = 0u;
-    if (!lut || !ops || !r->out || !lut->bundle_ready) return;
+    if (!lut || !ops || !r->out) return;
+    if (r->op == ZVP_LR_CAMERA) { /* works without filters too */
+        put_camera(lut, ops, r);
+        if (r->len >= r->cap) r->len = 0u;
+        return;
+    }
+    if (!lut->bundle_ready) return;
     if (r->op >= ZVP_LR_CHANGES) {
         const char *err = ops->blocked(ops->user);
         if (!err && lut->fine_editing) err = "busy";

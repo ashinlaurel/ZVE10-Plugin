@@ -141,6 +141,8 @@ typedef struct zvp_share_platform_ops {
     int (*seek_ro)(int fh, int64_t offset, int whence, int64_t *out_pos);
     int (*close_ro)(int fh);
     int (*stat_path)(const char *path, uint64_t *out_size, zvp_share_media_item_t *opt_time);
+    /* 存储卡剩余空间 (MB)：0 = 成功，1 = 无卡，<0 = 读取失败 */
+    int (*card_free)(uint32_t *out_mb);
     /* 配置文件持久化 */
     int (*load_ini)(char *buf, size_t cap, size_t *out_len);
     int (*save_ini)(const char *buf, size_t len);

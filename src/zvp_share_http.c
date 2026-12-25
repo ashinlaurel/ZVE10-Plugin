@@ -1047,6 +1047,44 @@ static bool handle_look_req(int fd, const char *what, const char *query, const c
 #endif
 
 #if ZVP_FEAT_LUT
+/* GET /api/camera: the page's status line. */
+static bool handle_camera_req(int fd, zvp_share_ctx_t *ctx, uint8_t *io_buf, size_t io_cap,
+                              bool keep_alive, bool head_only)
+{
+    static const char k_no_store[] = "Cache-Control: no-store\r\n";
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static int s_card = -1; /* 1 = card, 0 = none, -1 = not known */
+    static uint32_t s_free_mb = 0u;
+    static uint64_t s_read_ms = 0u;
+    zvp_lr_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.op = ZVP_LR_CAMERA;
+    r.out = (char *)io_buf;
+    r.cap = io_cap;
+    if (!zvp_lr_call(&r, &s_http_stop)) {
+        return send_simple_resp(fd, 503, "Service Unavailable", "text/plain", "busy", 4u,
+                                k_no_store, keep_alive, head_only);
+    }
+    const bool rec = strstr((const char *)io_buf, "\"rec\":1,") != NULL;
+    pthread_mutex_lock(&lock);
+    const uint64_t now = zvp_monotonic_ms();
+    /* Counting free space can take the card a while: now and then, never while recording. */
+    if (!rec && ctx->ops.card_free && (s_read_ms == 0u || now - s_read_ms >= 20000u)) {
+        uint32_t mb = 0u;
+        const int rc = ctx->ops.card_free(&mb);
+        s_card = rc == 0 ? 1 : (rc == 1 ? 0 : -1);
+        s_free_mb = mb;
+        s_read_ms = zvp_monotonic_ms();
+    }
+    const int card = s_card;
+    const uint32_t mb = s_free_mb;
+    pthread_mutex_unlock(&lock);
+    size_t len = r.len - 1u; /* two more fields, before the closing brace */
+    len += (size_t)snprintf((char *)io_buf + len, io_cap - len, ",\"card\":%d,\"free\":%u}", card, (unsigned)mb);
+    return send_simple_resp(fd, 200, "OK", "application/json; charset=utf-8", io_buf, len,
+                            k_no_store, keep_alive, head_only);
+}
+
 /* POST /api/look/save: the body is a whole filter set. body holds what came with the headers. */
 static bool handle_look_save(int fd, const char *query, const char *req, const char *body,
                              size_t have, size_t len, uint8_t *io_buf, size_t io_cap)
@@ -1197,6 +1235,8 @@ static bool dispatch_one_request(int cfd, zvp_share_ctx_t *ctx, uint8_t *io_buf,
         cont = send_simple_resp(cfd, 200, "OK", "application/javascript; charset=utf-8",
                                 g_zvp_share_looks_js, sizeof(g_zvp_share_looks_js) - 1u,
                                 "Cache-Control: no-store\r\n", keep_alive, is_head);
+    } else if (is_get && strcmp(target, "/api/camera") == 0) {
+        cont = handle_camera_req(cfd, ctx, io_buf, io_cap, keep_alive, is_head);
     } else if (is_get && strcmp(target, "/cube.js") == 0) {
         cont = send_simple_resp(cfd, 200, "OK", "application/javascript; charset=utf-8",
                                 g_zvp_share_cube_js, sizeof(g_zvp_share_cube_js) - 1u,

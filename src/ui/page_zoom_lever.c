@@ -170,8 +170,8 @@ static const char *rec_action_label(zvp_recbtn_action_t a)
         return ZVP_TR("上一个收藏滤镜", "Previous favorite", "Lọc yêu thích trước", "前のお気に入り", "ฟิลเตอร์โปรดก่อนหน้า", "Filter favorit lalu");
     case ZVP_RECBTN_FILTER_DRAWER:
         return ZVP_TR("打开滤镜抽屉", "Filter drawer", "Ngăn bộ lọc", "フィルタ一覧", "เปิดฟิลเตอร์", "Laci filter");
-    case ZVP_RECBTN_FILTER_GRID:
-        return ZVP_TR("全屏滤镜选择", "Filter picker (full)", "Chọn lọc toàn màn", "フィルタ選択 (全画面)", "เลือกฟิลเตอร์เต็มจอ", "Pilih filter (penuh)");
+    case ZVP_RECBTN_QUICK_PANEL:
+        return ZVP_TR("快捷菜单", "Quick panel", "Menu nhanh", "メニュー", "เมนู", "Panel cepat");
     case ZVP_RECBTN_FILTER_TOGGLE:
         return ZVP_TR("滤镜开关", "Filter on / off", "Bật / tắt lọc", "フィルタ 入 / 切", "เปิด / ปิดฟิลเตอร์", "Filter on / off");
     case ZVP_RECBTN_AWB_LOCK:

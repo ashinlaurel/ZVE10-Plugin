@@ -32,7 +32,7 @@ bool zvp_recbtn_action_available(zvp_recbtn_action_t action)
     case ZVP_RECBTN_NEXT_FAVORITE:
     case ZVP_RECBTN_PREV_FAVORITE:
     case ZVP_RECBTN_FILTER_DRAWER:
-    case ZVP_RECBTN_FILTER_GRID:
+    case ZVP_RECBTN_QUICK_PANEL:
     case ZVP_RECBTN_FILTER_TOGGLE:
         return ZVP_FEAT_LUT != 0;
     case ZVP_RECBTN_AWB_LOCK:
