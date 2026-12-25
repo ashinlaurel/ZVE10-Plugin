@@ -19,7 +19,9 @@ extern "C" {
 #define ZVP_LUT_MAX_DYN_LOOKS     72u
 #define ZVP_LUT_LEGACY_64_LOOKS   64u
 #define ZVP_LUT_VISIBLE_LOOKS     72u
-#define ZVP_LUT_NUM_SLOTS         (ZVP_LUT_VISIBLE_LOOKS + 1u) /* 0=关闭, 1..72=自定义滤镜 */
+#define ZVP_LUT_FAV_KEEP          32u /* favourites whose colour data is kept, so every set shows them */
+#define ZVP_LUT_NUM_SLOTS         (ZVP_LUT_VISIBLE_LOOKS + 1u + ZVP_LUT_FAV_KEEP) /* 0=关闭, 当前包, 其他包的收藏 */
+#define ZVP_LUT_LIST_ROWS         (ZVP_LUT_VISIBLE_LOOKS + 1u) /* longest list a screen shows */
 #define ZVP_LUT_ID_BYTES          32u
 #define ZVP_LUT_NAME_BYTES        64u
 #define ZVP_LUT_SHORT_BYTES       8u
@@ -53,6 +55,8 @@ extern "C" {
 #define ZVP_LUT_DIR_PATH          "/setting/zvp"
 #define ZVP_LUT_BUNDLE_PATH       "/setting/zvp/zvp_looks.zplook"
 #define ZVP_LUT_CFG_PATH          "/setting/zvp/zvp_color.cfg"
+#define ZVP_LUT_FAV_DATA_PATH     "/setting/zvp/zvp_favs.dat"
+#define ZVP_LUT_FAV_CFG_PATH      "/setting/zvp/zvp_favs.cfg"
 #define ZVP_LUT_EMBED_DEFAULT_PATH   "__EMBEDDED__"
 #define ZVP_LUT_EMBED_LEGACY_V1_PATH "__EMBEDDED_LEGACY_V1__"
 #define ZVP_LUT_EMBED_FUJI12_PATH    "__EMBEDDED_FUJI12__"
@@ -66,6 +70,7 @@ typedef struct zvp_lut_sd_item {
     char     name[ZVP_LUT_SD_NAME_LEN];
     char     path[ZVP_LUT_SD_PATH_LEN];
     uint32_t size;
+    uint32_t content;     /* zvp_lut_content_id of the file; 0 = not known */
     uint8_t  look_count;
     bool     is_embedded;
     bool     is_current;
@@ -183,6 +188,31 @@ typedef struct zvp_lut_cfg_disk {
     uint32_t               crc32;
 } zvp_lut_cfg_disk_t;
 
+/* One favourite's own look, whichever set it came from. */
+typedef struct zvp_lut_fav_entry {
+    uint32_t version;    /* of the bundle it was copied from */
+    uint32_t entry_size;
+    uint8_t  bytes[ZVP_LUT_BUNDLE_ENTRY_V2];
+} zvp_lut_fav_entry_t;
+
+/* Adjustments of the favourites, shared by all sets. */
+typedef struct zvp_lut_fav_adjust {
+    char                 id[ZVP_LUT_ID_BYTES];
+    zvp_lut_adjust_t     adjust;
+    zvp_lut_ext_adjust_t ext;
+    int8_t               sharpness;
+    uint8_t              grain;
+    uint8_t              soft;
+} zvp_lut_fav_adjust_t;
+
+typedef struct zvp_lut_fav_cfg {
+    uint32_t             magic;
+    uint32_t             version;
+    uint32_t             count;
+    zvp_lut_fav_adjust_t items[ZVP_LUT_VISIBLE_LOOKS];
+    uint32_t             crc32;
+} zvp_lut_fav_cfg_t;
+
 typedef struct zvp_lut_preview_info {
     int32_t rc;
     int32_t style;
@@ -274,6 +304,10 @@ typedef struct zvp_lut_ctx {
     bool             favorite[ZVP_LUT_NUM_SLOTS];
     char             favorite_ids[ZVP_LUT_VISIBLE_LOOKS][ZVP_LUT_ID_BYTES];
     uint8_t          favorite_count;
+    /* The last extra_count slots are favourites from other sets. */
+    uint32_t             extra_count;
+    zvp_lut_fav_entry_t *extra_entries; /* ZVP_LUT_FAV_KEEP of them, allocated on first use */
+    zvp_lut_fav_cfg_t    fav_cfg;
     bool             browse_fav; /* 当前滤镜选自抽屉收藏页：拨杆只走收藏（不落盘） */
 
     int      last_hook_rc;
@@ -381,6 +415,16 @@ int  zvp_lut_shutdown_reset(zvp_lut_ctx_t *ctx);
 int  zvp_lut_full_reset(zvp_lut_ctx_t *ctx);
 
 /* SD 卡 ZPLOOK01 (.zplook) 扫盘校验与在线热导入/恢复默认 */
+/* How far a converted filter is from its .cube, measured when it was made and kept in
+ * two spare bytes of its entry (older versions ignore them): average colour difference
+ * in steps of 0.05, and the worst 5 % in steps of 0.1. False: not known. */
+#define ZVP_LUT_ENTRY_ACCURACY    2598u
+/* Tells sets apart. The checksum at the end of a set cannot: every entry ends with its
+ * own CRC, which cancels out, so all sets with equally many filters share one value. */
+uint32_t zvp_lut_content_id(const uint8_t *bytes, size_t size);
+bool zvp_lut_slot_accuracy(const zvp_lut_ctx_t *ctx, uint32_t slot, uint8_t out[2]);
+/* False for "no filter" and for favourites that come from another set. */
+bool zvp_lut_slot_in_set(const zvp_lut_ctx_t *ctx, uint32_t slot);
 int  zvp_lut_validate_bundle(const uint8_t *bytes, size_t size, uint32_t *out_count, uint32_t *out_digest);
 int  zvp_lut_scan_sd_bundles(zvp_lut_ctx_t *ctx,
                              zvp_lut_sd_item_t *out_items,

@@ -1,6 +1,11 @@
 #define _GNU_SOURCE
 #include "zvp_runtime.h"
 #include "zvp_share_web.h"
+#if ZVP_FEAT_LUT
+#include "zvp_look_remote.h"
+#include "zvp_share_cube.h"
+#include "zvp_share_looks.h"
+#endif
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <dlfcn.h>
@@ -965,6 +970,123 @@ static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query,
     return false;   /* the response says Connection: close */
 }
 
+#if ZVP_FEAT_LUT
+/* /api/look/...: see zvp_look_remote.h. The UI thread does the work. */
+static bool handle_look_req(int fd, const char *what, const char *query, const char *req,
+                            bool is_get, uint8_t *io_buf, size_t io_cap,
+                            bool keep_alive, bool head_only)
+{
+    static const char k_no_store[] = "Cache-Control: no-store\r\n";
+    char v[24] = { 0 }, op[16] = { 0 };
+    if (is_get && strcmp(what, "scene") == 0) {
+        size_t n = 0u;
+        const uint8_t *px = zvp_lr_scene(&n);
+        return send_simple_resp(fd, 200, "OK", "application/octet-stream", px, n, NULL, keep_alive, head_only);
+    }
+    if (is_get && strcmp(what, "pics") == 0) {
+        (void)extract_query_param(query, "first", v, sizeof(v));
+        const uint32_t first = (uint32_t)atoi(v);
+        v[0] = '\0';
+        (void)extract_query_param(query, "count", v, sizeof(v));
+        const size_t n = zvp_lr_pics(first, (uint32_t)atoi(v), io_buf, io_cap, &s_http_stop);
+        if (n > 0u) {
+            return send_simple_resp(fd, 200, "OK", "application/octet-stream", io_buf, n,
+                                    k_no_store, keep_alive, head_only);
+        }
+        return send_simple_resp(fd, 503, "Service Unavailable", "text/plain", "busy", 4u,
+                                k_no_store, keep_alive, head_only);
+    }
+
+    zvp_lr_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.out = (char *)io_buf;
+    r.cap = io_cap;
+    bool known = true;
+    if (is_get) {
+        if (strcmp(what, "state") == 0) r.op = ZVP_LR_STATE;
+        else if (strcmp(what, "list") == 0) r.op = ZVP_LR_LIST;
+        else if (strcmp(what, "sets") == 0) r.op = ZVP_LR_SETS;
+        else if (strcmp(what, "file") == 0) {
+            r.op = ZVP_LR_READ_SET;
+            (void)extract_query_param(query, "path", r.path, sizeof(r.path));
+        }
+        else known = false;
+    } else {
+        /* Only our own page can add this header: another web site open on the
+         * same phone must not change the camera. */
+        const char *own = find_header_ci(req, "X-ZVP");
+        (void)extract_query_param(query, "op", op, sizeof(op));
+        (void)extract_query_param(query, "id", r.id, sizeof(r.id));
+        (void)extract_query_param(query, "path", r.path, sizeof(r.path));
+        (void)extract_query_param(query, "v", v, sizeof(v));
+        r.value = atoi(v);
+        v[0] = '\0';
+        r.param = extract_query_param(query, "p", v, sizeof(v)) && v[0] >= '0' && v[0] <= '9'
+                      ? (uint32_t)atoi(v) : ZVP_LR_PARAMS;
+        if (!own || strcmp(what, "do") != 0) known = false;
+        else if (strcmp(op, "select") == 0) r.op = ZVP_LR_SELECT;
+        else if (strcmp(op, "fav") == 0) r.op = ZVP_LR_FAVORITE;
+        else if (strcmp(op, "param") == 0) r.op = ZVP_LR_PARAM;
+        else if (strcmp(op, "reset") == 0) r.op = ZVP_LR_RESET;
+        else if (strcmp(op, "set") == 0) r.op = ZVP_LR_LOAD_SET;
+        else if (strcmp(op, "del") == 0) r.op = ZVP_LR_DELETE_SET;
+        else known = false;
+    }
+    if (!known) {
+        return send_simple_resp(fd, 400, "Bad Request", "text/plain", "bad req", 7u,
+                                k_no_store, keep_alive, head_only);
+    }
+    if (!zvp_lr_call(&r, &s_http_stop)) {
+        return send_simple_resp(fd, 503, "Service Unavailable", "text/plain", "busy", 4u,
+                                k_no_store, keep_alive, head_only);
+    }
+    return send_simple_resp(fd, 200, "OK",
+                            r.op == ZVP_LR_READ_SET ? "application/octet-stream" : "application/json; charset=utf-8",
+                            io_buf, r.len, k_no_store, keep_alive, head_only);
+}
+#endif
+
+#if ZVP_FEAT_LUT
+/* POST /api/look/save: the body is a whole filter set. body holds what came with the headers. */
+static bool handle_look_save(int fd, const char *query, const char *req, const char *body,
+                             size_t have, size_t len, uint8_t *io_buf, size_t io_cap)
+{
+    static const char k_no_store[] = "Cache-Control: no-store\r\n";
+    if (!find_header_ci(req, "X-ZVP") || len == 0u || len > ZVP_LUT_BUNDLE_MAX_BYTES || have > len) {
+        (void)send_simple_resp(fd, 400, "Bad Request", "text/plain", "bad req", 7u, k_no_store, false, false);
+        return false;
+    }
+    uint8_t *in = (uint8_t *)malloc(len);
+    bool ok = in != NULL;
+    if (ok) memcpy(in, body, have);
+    while (ok && have < len) {
+        const ssize_t n = s_http_stop ? 0 : recv(fd, in + have, len - have, MSG_DONTWAIT);
+        if (n > 0) have += (size_t)n;
+        else if (n == 0) ok = false;
+        else if (errno == EINTR) continue;
+        else if (errno == EAGAIN || errno == EWOULDBLOCK) ok = wait_fd(fd, POLLIN, 5000) > 0;
+        else ok = false;
+    }
+    zvp_lr_req_t r;
+    memset(&r, 0, sizeof(r));
+    r.op = ZVP_LR_SAVE_SET;
+    r.in = in;
+    r.in_len = len;
+    r.out = (char *)io_buf;
+    r.cap = io_cap;
+    (void)extract_query_param(query, "name", r.name, sizeof(r.name));
+    (void)extract_query_param(query, "path", r.path, sizeof(r.path));
+    ok = ok && zvp_lr_call(&r, &s_http_stop);
+    free(in);
+    if (ok) {
+        return send_simple_resp(fd, 200, "OK", "application/json; charset=utf-8", io_buf, r.len,
+                                k_no_store, false, false) && false; /* always a fresh connection next */
+    }
+    (void)send_simple_resp(fd, 503, "Service Unavailable", "text/plain", "busy", 4u, k_no_store, false, false);
+    return false;
+}
+#endif
+
 static void *apply_wifi_bg_thread(void *arg)
 {
     zvp_share_ctx_t *ctx = (zvp_share_ctx_t *)arg;
@@ -1070,6 +1192,20 @@ static bool dispatch_one_request(int cfd, zvp_share_ctx_t *ctx, uint8_t *io_buf,
                                 g_zvp_share_index_html, sizeof(g_zvp_share_index_html) - 1u,
                                 "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\n",
                                 keep_alive, is_head);
+#if ZVP_FEAT_LUT
+    } else if (is_get && strcmp(target, "/looks.js") == 0) {
+        cont = send_simple_resp(cfd, 200, "OK", "application/javascript; charset=utf-8",
+                                g_zvp_share_looks_js, sizeof(g_zvp_share_looks_js) - 1u,
+                                "Cache-Control: no-store\r\n", keep_alive, is_head);
+    } else if (is_get && strcmp(target, "/cube.js") == 0) {
+        cont = send_simple_resp(cfd, 200, "OK", "application/javascript; charset=utf-8",
+                                g_zvp_share_cube_js, sizeof(g_zvp_share_cube_js) - 1u,
+                                "Cache-Control: no-store\r\n", keep_alive, is_head);
+    } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/look/save") == 0) {
+        cont = handle_look_save(cfd, query, req, body, body_have, content_len, io_buf, io_cap);
+    } else if ((is_get || strcmp(method, "POST") == 0) && strncmp(target, "/api/look/", 10u) == 0) {
+        cont = handle_look_req(cfd, target + 10, query, req, is_get, io_buf, io_cap, keep_alive, is_head);
+#endif
     } else if (is_get && strcmp(target, "/api/status") == 0) {
         size_t slen = zvp_share_build_status_json(ctx, (char *)io_buf, io_cap);
         cont = send_simple_resp(cfd, 200, "OK", "application/json; charset=utf-8",

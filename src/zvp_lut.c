@@ -559,6 +559,23 @@ int zvp_lut_validate_bundle(const uint8_t *bytes, size_t size, uint32_t *out_cou
     return 0;
 }
 
+static void parse_look_entry(zvp_lut_ctx_t *ctx, uint32_t i, const uint8_t *e)
+{
+    memcpy(ctx->look_ids[i], e, ZVP_LUT_ID_BYTES);
+    (void)validate_utf8_cstr(e + 32, ZVP_LUT_NAME_BYTES, ctx->look_names[i], sizeof(ctx->look_names[i]));
+    (void)validate_utf8_cstr(e + 96, ZVP_LUT_SHORT_BYTES, ctx->look_short_names[i], sizeof(ctx->look_short_names[i]));
+
+    zvp_lut_adjust_t a;
+    a.contrast   = (int8_t)e[104];
+    a.saturation = (int8_t)e[105];
+    a.highlights = (int8_t)e[106];
+    a.shadows    = (int8_t)e[107];
+    a.fade       = e[108];
+    a.strength10 = e[109];
+    ctx->default_adjust[i] = a;
+    ctx->adjust[i] = a;
+}
+
 static int parse_bundle_into_ctx(zvp_lut_ctx_t *ctx, const uint8_t *bytes, size_t size)
 {
     uint32_t count = 0u, digest = 0u;
@@ -591,19 +608,7 @@ static int parse_bundle_into_ctx(zvp_lut_ctx_t *ctx, const uint8_t *bytes, size_
 
     for (uint32_t i = 1u; i <= count; i++) {
         const uint8_t *e = bytes + ZVP_LUT_BUNDLE_HEADER + (size_t)(i - 1u) * (size_t)entry_sz;
-        memcpy(ctx->look_ids[i], e, ZVP_LUT_ID_BYTES);
-        (void)validate_utf8_cstr(e + 32, ZVP_LUT_NAME_BYTES, ctx->look_names[i], sizeof(ctx->look_names[i]));
-        (void)validate_utf8_cstr(e + 96, ZVP_LUT_SHORT_BYTES, ctx->look_short_names[i], sizeof(ctx->look_short_names[i]));
-
-        zvp_lut_adjust_t a;
-        a.contrast   = (int8_t)e[104];
-        a.saturation = (int8_t)e[105];
-        a.highlights = (int8_t)e[106];
-        a.shadows    = (int8_t)e[107];
-        a.fade       = e[108];
-        a.strength10 = e[109];
-        ctx->default_adjust[i] = a;
-        ctx->adjust[i] = a;
+        parse_look_entry(ctx, i, e);
     }
 
     if (bytes != ctx->bundle_bytes) {
@@ -614,6 +619,7 @@ static int parse_bundle_into_ctx(zvp_lut_ctx_t *ctx, const uint8_t *bytes, size_
     ctx->bundle_version = ver;
     ctx->bundle_entry_size = entry_sz;
     ctx->num_slots = count + 1u;
+    ctx->extra_count = 0u;
     ctx->active_embed_kind = detect_embed_kind(ctx, bytes, size);
     ctx->bundle_ready = true;
     return 0;
@@ -763,6 +769,232 @@ static void lut_refresh_favorite_flags(zvp_lut_ctx_t *ctx)
     }
 }
 
+/* ---- favourites shared by all sets -----------------------------------------
+ * A set only holds its own looks, so each favourite's look is copied to
+ * ZVP_LUT_FAV_DATA_PATH. Favourites the loaded set does not have follow its own
+ * looks as extra slots, and so work like any other film. */
+
+#define FAV_DATA_MAGIC 0x5641465Au /* "ZFAV" */
+#define FAV_CFG_MAGIC  0x4341465Au /* "ZFAC" */
+#define FAV_VERSION    1u
+
+typedef struct fav_store {
+    uint32_t            magic;
+    uint32_t            version;
+    uint32_t            count;
+    uint32_t            crc32; /* of the entries */
+    zvp_lut_fav_entry_t entries[ZVP_LUT_FAV_KEEP];
+} fav_store_t;
+
+static size_t fav_store_bytes(const fav_store_t *st)
+{
+    return offsetof(fav_store_t, entries) + (size_t)st->count * sizeof(st->entries[0]);
+}
+
+static bool fav_entry_ok(const zvp_lut_fav_entry_t *e)
+{
+    return bundle_version_entry_valid(e->version, e->entry_size) && e->entry_size <= sizeof(e->bytes) &&
+           e->bytes[0] != 0u && memchr(e->bytes, 0, ZVP_LUT_ID_BYTES) != NULL &&
+           zvp_lut_crc32(e->bytes, e->entry_size - 4u) == rd_le32(e->bytes + e->entry_size - 4u);
+}
+
+static void fav_store_read(const zvp_lut_ctx_t *ctx, fav_store_t *st)
+{
+    size_t got = 0u;
+    bool ok = ctx->ops.read_file &&
+              ctx->ops.read_file(ZVP_LUT_FAV_DATA_PATH, st, sizeof(*st), &got) == 0 &&
+              got >= offsetof(fav_store_t, entries) && st->magic == FAV_DATA_MAGIC &&
+              st->version == FAV_VERSION && st->count <= ZVP_LUT_FAV_KEEP && got == fav_store_bytes(st) &&
+              st->crc32 == zvp_lut_crc32(st->entries, (size_t)st->count * sizeof(st->entries[0]));
+    for (uint32_t i = 0u; ok && i < st->count; i++) ok = fav_entry_ok(&st->entries[i]);
+    if (!ok) memset(st, 0, sizeof(*st));
+}
+
+static const zvp_lut_fav_entry_t *fav_find(const zvp_lut_fav_entry_t *list, uint32_t count, const char *id)
+{
+    for (uint32_t i = 0u; list && i < count; i++) {
+        if (id_equal((const char *)list[i].bytes, id)) return &list[i];
+    }
+    return NULL;
+}
+
+static bool fav_copy_from_bundle(const void *data, size_t len, const char *id, zvp_lut_fav_entry_t *out)
+{
+    const uint8_t *b = (const uint8_t *)data;
+    if (!b || len < ZVP_LUT_BUNDLE_HEADER) return false;
+    const uint32_t ver = rd_le32(b + 8), count = rd_le32(b + 12), sz = rd_le32(b + 16);
+    if (!bundle_version_entry_valid(ver, sz) || sz > sizeof(out->bytes) || count > ZVP_LUT_VISIBLE_LOOKS ||
+        len < ZVP_LUT_BUNDLE_HEADER + (size_t)count * sz) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        const uint8_t *e = b + ZVP_LUT_BUNDLE_HEADER + (size_t)i * sz;
+        if (!id_equal((const char *)e, id)) continue;
+        memset(out, 0, sizeof(*out));
+        out->version = ver;
+        out->entry_size = sz;
+        memcpy(out->bytes, e, sz);
+        return fav_entry_ok(out);
+    }
+    return false;
+}
+
+/* Makes the stored looks match the list of favourites. The version that was
+ * starred is kept when another set has a look of the same name. A look that is
+ * nowhere to be found joins the next time its set is loaded.
+ * Returns the store (free it), or NULL when there is no memory for it. */
+static fav_store_t *fav_store_sync(zvp_lut_ctx_t *ctx)
+{
+    fav_store_t *old = (fav_store_t *)calloc(1u, sizeof(*old));
+    fav_store_t *now = (fav_store_t *)calloc(1u, sizeof(*now));
+    if (!old || !now) {
+        free(old);
+        free(now);
+        return NULL;
+    }
+    fav_store_read(ctx, old);
+    for (uint32_t f = 0u; f < ctx->favorite_count && f < ZVP_LUT_VISIBLE_LOOKS && now->count < ZVP_LUT_FAV_KEEP; f++) {
+        const char *id = ctx->favorite_ids[f];
+        zvp_lut_fav_entry_t *out = &now->entries[now->count];
+        const zvp_lut_fav_entry_t *have = fav_find(old->entries, old->count, id);
+        if (!have && !fav_copy_from_bundle(ctx->bundle_bytes, ctx->bundle_size, id, out)) {
+            have = fav_find(ctx->extra_entries, ctx->extra_count, id);
+            if (!have &&
+                !fav_copy_from_bundle(ctx->ops.default_bundle_data, ctx->ops.default_bundle_len, id, out) &&
+                !fav_copy_from_bundle(ctx->ops.legacy_v1_bundle_data, ctx->ops.legacy_v1_bundle_len, id, out) &&
+                !fav_copy_from_bundle(ctx->ops.fuji12_bundle_data, ctx->ops.fuji12_bundle_len, id, out) &&
+                !fav_copy_from_bundle(ctx->ops.arri10_bundle_data, ctx->ops.arri10_bundle_len, id, out)) {
+                memset(out, 0, sizeof(*out));
+                continue;
+            }
+        }
+        if (have) *out = *have;
+        now->count++;
+    }
+    now->magic = FAV_DATA_MAGIC;
+    now->version = FAV_VERSION;
+    now->crc32 = zvp_lut_crc32(now->entries, (size_t)now->count * sizeof(now->entries[0]));
+    const bool same = now->count == old->count &&
+                      memcmp(now->entries, old->entries, (size_t)now->count * sizeof(now->entries[0])) == 0;
+    if (!same && ctx->ops.atomic_write_file) {
+        (void)ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ZVP_LUT_FAV_DATA_PATH, now, fav_store_bytes(now));
+    }
+    free(old);
+    return now;
+}
+
+static uint32_t fav_native_slots(const zvp_lut_ctx_t *ctx)
+{
+    return ctx->num_slots > ctx->extra_count ? ctx->num_slots - ctx->extra_count : 1u;
+}
+
+/* Adds the stored favourites that the loaded set does not have. */
+static void fav_attach_extras(zvp_lut_ctx_t *ctx, const fav_store_t *st)
+{
+    ctx->num_slots = fav_native_slots(ctx);
+    ctx->extra_count = 0u;
+    if (!st || st->count == 0u) return;
+    if (!ctx->extra_entries) {
+        ctx->extra_entries = (zvp_lut_fav_entry_t *)calloc(ZVP_LUT_FAV_KEEP, sizeof(*ctx->extra_entries));
+        if (!ctx->extra_entries) return;
+    }
+    const uint32_t native = ctx->num_slots;
+    for (uint32_t i = 0u; i < st->count && ctx->num_slots < ZVP_LUT_NUM_SLOTS; i++) {
+        const zvp_lut_fav_entry_t *e = &st->entries[i];
+        bool in_set = false;
+        for (uint32_t s = 1u; s < native && !in_set; s++) in_set = id_equal((const char *)e->bytes, ctx->look_ids[s]);
+        if (in_set) continue;
+        const uint32_t slot = ctx->num_slots;
+        ctx->extra_entries[ctx->extra_count] = *e;
+        parse_look_entry(ctx, slot, e->bytes);
+        zvp_lut_ext_adjust_zero(&ctx->ext_adjust[slot]);
+        ctx->sharpness[slot] = 0;
+        ctx->grain[slot] = 0u;
+        ctx->soft[slot] = 0u;
+        ctx->extra_count++;
+        ctx->num_slots++;
+    }
+}
+
+static void fav_cfg_read(zvp_lut_ctx_t *ctx)
+{
+    zvp_lut_fav_cfg_t *c = &ctx->fav_cfg;
+    size_t got = 0u;
+    if (!ctx->ops.read_file || ctx->ops.read_file(ZVP_LUT_FAV_CFG_PATH, c, sizeof(*c), &got) != 0 ||
+        got != sizeof(*c) || c->magic != FAV_CFG_MAGIC || c->version != FAV_VERSION ||
+        c->count > ZVP_LUT_VISIBLE_LOOKS || c->crc32 != zvp_lut_crc32(c, offsetof(zvp_lut_fav_cfg_t, crc32))) {
+        memset(c, 0, sizeof(*c));
+    }
+}
+
+static uint32_t fav_slot_of(const zvp_lut_ctx_t *ctx, const char *id)
+{
+    for (uint32_t s = 1u; s < ctx->num_slots; s++) {
+        if (id_equal(id, ctx->look_ids[s])) return s;
+    }
+    return 0u;
+}
+
+static bool fav_id_listed(const zvp_lut_ctx_t *ctx, const char *id)
+{
+    for (uint32_t f = 0u; f < ctx->favorite_count && f < ZVP_LUT_VISIBLE_LOOKS; f++) {
+        if (id_equal(id, ctx->favorite_ids[f])) return true;
+    }
+    return false;
+}
+
+static void fav_cfg_apply(zvp_lut_ctx_t *ctx)
+{
+    for (uint32_t i = 0u; i < ctx->fav_cfg.count; i++) {
+        const zvp_lut_fav_adjust_t *a = &ctx->fav_cfg.items[i];
+        const uint32_t s = fav_id_listed(ctx, a->id) ? fav_slot_of(ctx, a->id) : 0u;
+        if (s == 0u) continue;
+        if (zvp_lut_adjust_valid(a->adjust)) ctx->adjust[s] = a->adjust;
+        if (zvp_lut_ext_adjust_valid(&a->ext)) ctx->ext_adjust[s] = a->ext;
+        if (a->sharpness != ZVP_LUT_SHARPNESS_NATIVE && zvp_lut_sharpness_valid(a->sharpness)) ctx->sharpness[s] = a->sharpness;
+        if (zvp_lut_grain_valid(a->grain)) ctx->grain[s] = a->grain;
+        if (zvp_lut_soft_valid(a->soft)) ctx->soft[s] = a->soft;
+    }
+}
+
+/* Takes the favourites' adjustments from their slots; written only when changed. */
+static void fav_cfg_save(zvp_lut_ctx_t *ctx)
+{
+    zvp_lut_fav_cfg_t *now = (zvp_lut_fav_cfg_t *)calloc(1u, sizeof(*now));
+    if (!now) return;
+    now->magic = FAV_CFG_MAGIC;
+    now->version = FAV_VERSION;
+    for (uint32_t f = 0u; f < ctx->favorite_count && f < ZVP_LUT_VISIBLE_LOOKS; f++) {
+        const char *id = ctx->favorite_ids[f];
+        zvp_lut_fav_adjust_t *a = &now->items[now->count];
+        const uint32_t s = fav_slot_of(ctx, id);
+        if (s != 0u) {
+            memcpy(a->id, id, sizeof(a->id));
+            a->adjust = ctx->adjust[s];
+            a->ext = ctx->ext_adjust[s];
+            a->sharpness = ctx->sharpness[s];
+            a->grain = ctx->grain[s];
+            a->soft = ctx->soft[s];
+            now->count++;
+            continue;
+        }
+        for (uint32_t i = 0u; i < ctx->fav_cfg.count; i++) { /* its set is not loaded: keep what we had */
+            if (id_equal(id, ctx->fav_cfg.items[i].id)) {
+                *a = ctx->fav_cfg.items[i];
+                now->count++;
+                break;
+            }
+        }
+    }
+    now->crc32 = zvp_lut_crc32(now, offsetof(zvp_lut_fav_cfg_t, crc32));
+    const bool nothing = now->count == 0u && ctx->fav_cfg.count == 0u;
+    if (!nothing && memcmp(now, &ctx->fav_cfg, sizeof(*now)) != 0 &&
+        ctx->ops.atomic_write_file(ZVP_LUT_DIR_PATH, ZVP_LUT_FAV_CFG_PATH, now, sizeof(*now)) == 0) {
+        ctx->fav_cfg = *now;
+    }
+    free(now);
+}
+
 static void load_cfg_from_disk(zvp_lut_ctx_t *ctx)
 {
     ctx->active_sel = 0u;
@@ -793,6 +1025,9 @@ static void load_cfg_from_disk(zvp_lut_ctx_t *ctx)
             ctx->favorite_count++;
         }
     }
+    fav_store_t *favs = fav_store_sync(ctx);
+    fav_attach_extras(ctx, favs);
+    free(favs);
 
     for (uint32_t i = 1u; i < ctx->num_slots; i++) {
         const char *id = ctx->look_ids[i];
@@ -822,6 +1057,8 @@ static void load_cfg_from_disk(zvp_lut_ctx_t *ctx)
         }
     }
     free(cfg);
+    fav_cfg_read(ctx);
+    fav_cfg_apply(ctx);
     lut_refresh_favorite_flags(ctx);
 }
 
@@ -866,6 +1103,7 @@ static int save_cfg_to_disk(zvp_lut_ctx_t *ctx)
     ctx->last_cfg_rc = rc;
     if (rc == 0) {
         ctx->cfg_dirty = false;
+        fav_cfg_save(ctx);
     }
     return rc;
 }
@@ -1946,7 +2184,7 @@ int zvp_lut_load_bundle_and_cfg(zvp_lut_ctx_t *ctx)
 
     load_cfg_from_disk(ctx);
     snprintf(ctx->last_msg, sizeof(ctx->last_msg), ZVP_TR("就绪 (%u款%s) · 当前: %s", "Ready (%u%s) · Cur: %s", "Sẵn sàng (%u%s) · %s", "準備完了 (%u種%s) · 現在: %s", "พร้อม (%u%s) · ตอนนี้: %s", "Siap (%u%s) · Kini: %s"),
-             (unsigned)(ctx->num_slots > 0u ? ctx->num_slots - 1u : 0u),
+             (unsigned)(fav_native_slots(ctx) - 1u),
              ctx->bundle_from_embedded ? ZVP_TR("/内置", "/Built-in", "/Cài sẵn", "/内蔵", "/ในตัว", "/Bawaan") : ZVP_TR("/闪存", "/Flash", "/Flash", "/本体", "/แฟลช", "/Flash"),
              ctx->look_names[ctx->active_sel]);
     return 0;
@@ -2854,6 +3092,8 @@ int zvp_lut_full_reset(zvp_lut_ctx_t *ctx)
     }
     memset(ctx->favorite_ids, 0, sizeof(ctx->favorite_ids));
     ctx->favorite_count = 0u;
+    fav_attach_extras(ctx, NULL);
+    memset(&ctx->fav_cfg, 0, sizeof(ctx->fav_cfg));
     ctx->active_sel = 0u;
     ctx->fine_editing = false;
     ctx->fine_sel = 0u;
@@ -2863,10 +3103,48 @@ int zvp_lut_full_reset(zvp_lut_ctx_t *ctx)
 
     if (ctx->ops.remove_file) {
         (void)ctx->ops.remove_file(ZVP_LUT_CFG_PATH);
+        (void)ctx->ops.remove_file(ZVP_LUT_FAV_DATA_PATH);
+        (void)ctx->ops.remove_file(ZVP_LUT_FAV_CFG_PATH);
         (void)ctx->ops.remove_file(ZVP_LUT_BUNDLE_PATH);
     }
     snprintf(ctx->last_msg, sizeof(ctx->last_msg), "%s", ZVP_TR("已恢复出厂滤镜与默认包", "Filters & bundle reset to stock", "Đã khôi phục bộ lọc và gói gốc", "フィルタと既定パックを初期化", "รีเซ็ตฟิลเตอร์เป็นค่าโรงงานแล้ว", "Filter & paket direset"));
     return rc;
+}
+
+uint32_t zvp_lut_content_id(const uint8_t *bytes, size_t size)
+{
+    if (!bytes || size < ZVP_LUT_BUNDLE_HEADER + 4u) return 0u;
+    const uint32_t count = rd_le32(bytes + 12), sz = rd_le32(bytes + 16);
+    if (count > ZVP_LUT_VISIBLE_LOOKS || sz < 4u || sz > ZVP_LUT_BUNDLE_ENTRY_V2 ||
+        size != ZVP_LUT_BUNDLE_HEADER + (size_t)count * sz + 4u) {
+        return 0u;
+    }
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 1u; i <= count; i++) {
+        h = (h ^ rd_le32(bytes + ZVP_LUT_BUNDLE_HEADER + (size_t)i * sz - 4u)) * 16777619u;
+        h ^= h >> 15;
+    }
+    return h ? h : 1u;
+}
+
+bool zvp_lut_slot_in_set(const zvp_lut_ctx_t *ctx, uint32_t slot)
+{
+    return ctx && ctx->bundle_ready && slot > 0u && slot < fav_native_slots(ctx);
+}
+
+bool zvp_lut_slot_accuracy(const zvp_lut_ctx_t *ctx, uint32_t slot, uint8_t out[2])
+{
+    if (!ctx || !out || !ctx->bundle_ready || slot == 0u || slot >= ctx->num_slots) return false;
+    const uint32_t native = fav_native_slots(ctx);
+    const uint8_t *e = NULL;
+    if (slot < native) {
+        e = ctx->bundle_bytes + ZVP_LUT_BUNDLE_HEADER + (size_t)(slot - 1u) * ctx->bundle_entry_size;
+    } else if (ctx->extra_entries && slot - native < ctx->extra_count) {
+        e = ctx->extra_entries[slot - native].bytes;
+    }
+    if (!e || e[ZVP_LUT_ENTRY_ACCURACY] == 0u) return false;
+    memcpy(out, e + ZVP_LUT_ENTRY_ACCURACY, 2u);
+    return true;
 }
 
 static void find_saved_adjust_for_id(const zvp_lut_ctx_t *ctx,
@@ -2952,8 +3230,10 @@ int zvp_lut_scan_sd_bundles(zvp_lut_ctx_t *ctx,
             sd_cnt = cap_for_sd;
         }
         if (ctx->bundle_ready && ctx->active_embed_kind == 0u) {
+            const uint32_t current = zvp_lut_content_id(ctx->bundle_bytes, ctx->bundle_size);
             for (uint32_t i = 0u; i < sd_cnt; i++) {
-                if (!out_items[i].is_embedded && out_items[i].size == ctx->bundle_size) {
+                if (!out_items[i].is_embedded && out_items[i].size == ctx->bundle_size &&
+                    (out_items[i].content == 0u || out_items[i].content == current)) {
                     out_items[i].is_current = true;
                 }
             }
@@ -3053,6 +3333,9 @@ int zvp_lut_hot_import_bytes(zvp_lut_ctx_t *ctx,
         has_saved = true;
     }
 
+    if (ctx->cfg_dirty && ctx->bundle_ready) {
+        (void)save_cfg_to_disk(ctx); /* adjustments made since the last save, favourites' included */
+    }
     int prc = parse_bundle_into_ctx(ctx, bytes, size);
     if (prc != 0) {
         return prc;
@@ -3340,6 +3623,13 @@ bool zvp_lut_get_base_slot_packet(const zvp_lut_ctx_t *ctx,
     if (sel == 0u || sel >= ctx->num_slots) {
         return false;
     }
+    const uint32_t native = fav_native_slots(ctx);
+    if (ctx->extra_count > 0u && sel >= native) { /* a favourite from another set */
+        if (!ctx->extra_entries) return false;
+        const zvp_lut_fav_entry_t *f = &ctx->extra_entries[sel - native];
+        decode_slot_packet(f->bytes, f->version, f->entry_size, sel - 1u, out_pkt);
+        return true;
+    }
     uint32_t entry_idx = sel - 1u;
     uint32_t ver = (ctx->bundle_version != 0u) ? ctx->bundle_version : 1u;
     uint32_t entry_sz = (ctx->bundle_entry_size != 0u) ? ctx->bundle_entry_size : ZVP_LUT_BUNDLE_ENTRY;
@@ -3527,6 +3817,9 @@ uint8_t zvp_lut_slot_category(const zvp_lut_ctx_t *lut, uint32_t slot)
     if (!lut || slot == 0u || slot >= lut->num_slots) {
         return ZVP_LUT_CAT_SONY;
     }
+    if (lut->extra_count > 0u && lut->favorite[slot] && slot >= fav_native_slots(lut)) {
+        return ZVP_LUT_CAT_FAV; /* not part of this set, so only listed there */
+    }
     const char *id = lut->look_ids[slot];
     if (strncmp(id, "fuji-", 5) == 0) {
         return ZVP_LUT_CAT_FUJI;
@@ -3688,6 +3981,7 @@ int zvp_lut_toggle_favorite(zvp_lut_ctx_t *ctx, uint32_t slot, bool *out_fav)
         if (wrc != 0) {
             return wrc;
         }
+        free(fav_store_sync(ctx));
     }
     snprintf(ctx->last_msg, sizeof(ctx->last_msg),
              next_fav ? ZVP_TR("已收藏: %s", "Favorited: %s", "Đã lưu: %s", "お気に入り登録: %s", "เพิ่มรายการโปรด: %s", "Favorit: %s")

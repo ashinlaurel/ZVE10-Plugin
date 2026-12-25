@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -586,6 +587,19 @@ int zvp_hal_write_sd_file(const char *dir, const char *path, const void *buf, si
     return err;
 }
 
+int zvp_hal_remove_sd_file(const char *path)
+{
+    if (!path || !path[0]) return -EINVAL;
+    if (zvp_runtime_is_power_quiescing()) return -ESHUTDOWN;
+    if (!is_fsys_drive_path(path)) return zvp_hal_remove_file(path);
+    resolve_fsys_syms();
+    if (!s_fsys_remove) return -ENOSYS;
+    zvp_hal_fsys_io_lock();
+    const int rc = s_fsys_remove(path);
+    zvp_hal_fsys_io_unlock();
+    return rc;
+}
+
 static int fsys_write_buf(int fh, const void *buf, size_t len)
 {
     size_t done = 0u;
@@ -775,10 +789,12 @@ int zvp_hal_read_sd_range(const char *path, size_t offset, void *buf, size_t len
 }
 
 #if ZVP_FEAT_LUT
+/* Also .ZPL: cards that only take short names (FAT32) cannot hold ".zplook". */
 static bool ends_with_zplook_ci(const char *name)
 {
     if (!name) return false;
     size_t len = strlen(name);
+    if (len > 4u && strcasecmp(name + len - 4u, ".zpl") == 0) return true;
     if (len < 7u) return false;
     const char *ext = name + len - 7u;
     return ext[0] == '.' &&
@@ -834,6 +850,7 @@ static void try_add_sd_bundle(zvp_lut_sd_item_t *items,
     snprintf(it->name, sizeof(it->name), "%s", name);
     snprintf(it->path, sizeof(it->path), "%s", used_path);
     it->size = (uint32_t)got;
+    it->content = zvp_lut_content_id(scratch_buf, got);
     it->look_count = (uint8_t)lcnt;
     it->is_embedded = false;
     zvp_logf("[lut] sd 发现有效包: %s (%u款, %uB)", used_path, (unsigned)lcnt, (unsigned)got);

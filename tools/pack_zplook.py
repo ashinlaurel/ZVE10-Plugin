@@ -87,6 +87,18 @@ def validate_recipe(recipe: dict[str, Any]) -> None:
                 raise ValueError(f"dyn_chroma.{key} 非法或越界 [{lo}..{hi}]: {vals}")
 
 
+def _accuracy_bytes(recipe: dict[str, Any]) -> tuple[int, int]:
+    """Colour difference from the source .cube (CIEDE2000), for the File Share page.
+
+    Average in steps of 0.05, worst 5 % in steps of 0.1. (0, 0) = not known. Stored in
+    two bytes of the entry that the camera otherwise ignores."""
+    m = recipe.get("metrics") or {}
+    if recipe.get("source", {}).get("type") != "cube" or "quantized_mean_delta_e00" not in m:
+        return 0, 0
+    mean = max(1, min(255, round(float(m["quantized_mean_delta_e00"]) * 20)))
+    return mean, max(0, min(255, round(float(m.get("quantized_p95_delta_e00", 0)) * 10)))
+
+
 def _extract_hw_fields(recipe: dict[str, Any]) -> dict[str, Any]:
     validate_recipe(recipe)
     ch = recipe.get("channels", {})
@@ -194,7 +206,7 @@ def pack_zplook_entry(
     struct.pack_into("<405I", buf, 192, *f["lut_words"])
     struct.pack_into("<96I", buf, 1812, *f["sub0_y96"])
     struct.pack_into("<96I", buf, 2196, *f["sub1_y96"])
-    struct.pack_into("<9B9B2B", buf, 2580, *f["sub0_exps"], *f["sub1_exps"], 0, 0)
+    struct.pack_into("<9B9B2B", buf, 2580, *f["sub0_exps"], *f["sub1_exps"], *_accuracy_bytes(recipe))
 
     if version == ZPLOOK_VERSION_V2:
         dyn = f["dyn_chroma"]

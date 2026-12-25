@@ -44,10 +44,10 @@ typedef struct zvp_lut_drawer_ctx {
 
     lv_obj_t *left_panel;
     lv_obj_t *list;
-    lv_obj_t *row_btns[ZVP_LUT_NUM_SLOTS];
-    lv_obj_t *row_names[ZVP_LUT_NUM_SLOTS];
-    lv_obj_t *row_favs[ZVP_LUT_NUM_SLOTS];
-    lv_obj_t *row_mod_dots[ZVP_LUT_NUM_SLOTS];
+    lv_obj_t *row_btns[ZVP_LUT_LIST_ROWS];
+    lv_obj_t *row_names[ZVP_LUT_LIST_ROWS];
+    lv_obj_t *row_favs[ZVP_LUT_LIST_ROWS];
+    lv_obj_t *row_mod_dots[ZVP_LUT_LIST_ROWS];
     lv_obj_t *btn_off;
     lv_obj_t *lbl_off_ico;
     lv_obj_t *lbl_off_txt;
@@ -83,7 +83,7 @@ typedef struct zvp_lut_drawer_ctx {
     uint8_t           last_brand_cat; /* 1..7 */
     uint8_t           visible_count;
     uint8_t           last_in_cat[ZVP_LUT_CAT_COUNT]; /* film last used in each group */
-    uint8_t           row_slots[ZVP_LUT_NUM_SLOTS];
+    uint8_t           row_slots[ZVP_LUT_LIST_ROWS];
     bool              sd_mode;
     uint8_t           sd_count;
     bool              sd_has_card_files;
@@ -144,7 +144,7 @@ static void rebuild_visible_rows(const zvp_lut_ctx_t *lut)
     }
     uint8_t cnt = 0u;
     if (s_drw.cat == ZVP_LUT_CAT_FAV) {
-        for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_NUM_SLOTS; s++) {
+        for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_LIST_ROWS; s++) {
             if (zvp_lut_is_favorite(lut, s)) {
                 s_drw.row_slots[cnt++] = (uint8_t)s;
             }
@@ -155,13 +155,13 @@ static void rebuild_visible_rows(const zvp_lut_ctx_t *lut)
         s_drw.visible_count = cnt;
         return;
     }
-    for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_NUM_SLOTS; s++) {
+    for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_LIST_ROWS; s++) {
         if (zvp_lut_slot_category(lut, s) == s_drw.cat) {
             s_drw.row_slots[cnt++] = (uint8_t)s;
         }
     }
     if (cnt == 0u) {
-        for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_NUM_SLOTS; s++) {
+        for (uint32_t s = 1u; s < nslots && cnt < ZVP_LUT_LIST_ROWS; s++) {
             s_drw.row_slots[cnt++] = (uint8_t)s;
         }
     }
@@ -1149,7 +1149,7 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_set_style_bg_color(s_drw.list, ZVP_COLOR_WHITE, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(s_drw.list, 136, LV_PART_SCROLLBAR);
 
-    for (uint32_t i = 0u; i < ZVP_LUT_NUM_SLOTS; i++) {
+    for (uint32_t i = 0u; i < ZVP_LUT_LIST_ROWS; i++) {
         lv_obj_t *row = lv_button_create(s_drw.list);
         zvp_ui_style_frameless_item(row);
         lv_obj_set_size(row, ZVP_DRW_LIST_W - 6, ZVP_DRW_ROW_H);
@@ -1401,7 +1401,7 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
     set_obj_hidden(s_drw.btn_off, settings);
     if (s_drw.sd_mode) {
         uint32_t sd_vis = sd_visible_rows();
-        for (uint32_t r = 0u; r < ZVP_LUT_NUM_SLOTS; r++) {
+        for (uint32_t r = 0u; r < ZVP_LUT_LIST_ROWS; r++) {
             lv_obj_t *row = s_drw.row_btns[r];
             if (!row) continue;
             if (r >= sd_vis) {
@@ -1436,7 +1436,7 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
         }
     } else {
         rebuild_visible_rows(&rt->lut);
-        for (uint32_t r = 0u; r < ZVP_LUT_NUM_SLOTS; r++) {
+        for (uint32_t r = 0u; r < ZVP_LUT_LIST_ROWS; r++) {
             lv_obj_t *row = s_drw.row_btns[r];
             if (!row) continue;
             if (r >= s_drw.visible_count) {

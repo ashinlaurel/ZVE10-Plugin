@@ -41,6 +41,10 @@
 #endif
 #if ZVP_FEAT_LUT
 #include "zvp_lut.h"
+#if ZVP_FEAT_FILE_SHARE
+#include "zvp_look_remote.h"
+#include <pthread.h>
+#endif
 #include "zvp_color_blob.h"
 #include "zvp_zplook_builtins.h"
 #endif
@@ -1268,6 +1272,13 @@ static size_t   g_mock_lut_bundle_disk_len = 0u;
 static uint8_t  g_mock_lut_sd_disk[ZVP_LUT_BUNDLE_MAX_BYTES];
 static size_t   g_mock_lut_sd_disk_len = 0u;
 static uint8_t  g_mock_lut_cfg_disk[8192];
+static uint8_t  g_mock_lut_fav_disk[2][100000]; /* data, adjustments */
+static size_t   g_mock_lut_fav_len[2];
+static uint32_t g_mock_lut_fav_writes[2];
+static int mock_lut_fav_idx(const char *path)
+{
+    return strcmp(path, ZVP_LUT_FAV_DATA_PATH) == 0 ? 0 : (strcmp(path, ZVP_LUT_FAV_CFG_PATH) == 0 ? 1 : -1);
+}
 static size_t   g_mock_lut_cfg_disk_len = 0u;
 
 static void reset_mock_lut_rtos_mem_only(void)
@@ -1290,6 +1301,8 @@ static void reset_mock_lut_rtos_mem_only(void)
 
 static void reset_mock_lut_hw_and_disk(void)
 {
+    memset(g_mock_lut_fav_len, 0, sizeof(g_mock_lut_fav_len));
+    memset(g_mock_lut_fav_writes, 0, sizeof(g_mock_lut_fav_writes));
     reset_mock_lut_rtos_mem_only();
 
     g_mock_lut_phys_writes = 0;
@@ -1355,6 +1368,14 @@ static int mock_lut_phys_write(uint32_t paddr, const void *buf, size_t len)
 
 static int mock_lut_read_file(const char *path, void *buf, size_t cap, size_t *out_len)
 {
+    const int fi = mock_lut_fav_idx(path);
+    if (fi >= 0) {
+        if (g_mock_lut_fav_len[fi] == 0u) return -2;
+        if (g_mock_lut_fav_len[fi] > cap) return -27;
+        memcpy(buf, g_mock_lut_fav_disk[fi], g_mock_lut_fav_len[fi]);
+        if (out_len) *out_len = g_mock_lut_fav_len[fi];
+        return 0;
+    }
     if (strcmp(path, ZVP_LUT_BUNDLE_PATH) == 0 && g_mock_lut_bundle_disk_len > 0u) {
         if (g_mock_lut_bundle_disk_len > cap) return -27;
         memcpy(buf, g_mock_lut_bundle_disk, g_mock_lut_bundle_disk_len);
@@ -1373,6 +1394,14 @@ static int mock_lut_read_file(const char *path, void *buf, size_t cap, size_t *o
 static int mock_lut_atomic_write(const char *dir, const char *path, const void *buf, size_t len)
 {
     assert(strcmp(dir, ZVP_LUT_DIR_PATH) == 0);
+    const int fi = mock_lut_fav_idx(path);
+    if (fi >= 0) {
+        assert(len <= sizeof(g_mock_lut_fav_disk[fi]));
+        memcpy(g_mock_lut_fav_disk[fi], buf, len);
+        g_mock_lut_fav_len[fi] = len;
+        g_mock_lut_fav_writes[fi]++;
+        return 0;
+    }
     if (strcmp(path, ZVP_LUT_BUNDLE_PATH) == 0) {
         assert(len <= sizeof(g_mock_lut_bundle_disk));
         memcpy(g_mock_lut_bundle_disk, buf, len);
@@ -1390,6 +1419,11 @@ static int mock_lut_atomic_write(const char *dir, const char *path, const void *
 
 static int mock_lut_remove_file(const char *path)
 {
+    const int fi = mock_lut_fav_idx(path);
+    if (fi >= 0) {
+        g_mock_lut_fav_len[fi] = 0u;
+        return 0;
+    }
     if (strcmp(path, ZVP_LUT_BUNDLE_PATH) == 0) {
         g_mock_lut_bundle_disk_len = 0u;
         return 0;
@@ -1526,6 +1560,535 @@ static void init_default_lut_ops(zvp_lut_platform_ops_t *ops)
 }
 
 static int8_t test_sext7(uint32_t b);
+
+static uint32_t fav_test_slot(const zvp_lut_ctx_t *c, const char *id)
+{
+    for (uint32_t i = 1u; i < c->num_slots; i++) if (strcmp(c->look_ids[i], id) == 0) return i;
+    return 0u;
+}
+
+/* A set with other names, made from the first looks of the built-in one. */
+static size_t fav_test_make_set(uint8_t *out, uint32_t count, const char *prefix)
+{
+    const uint8_t *src = (const uint8_t *)g_zvp_zplook_default_blob;
+    uint32_t sz = 0u;
+    memcpy(&sz, src + 16, 4u);
+    memcpy(out, src, ZVP_LUT_BUNDLE_HEADER + (size_t)count * sz);
+    memcpy(out + 12, &count, 4u);
+    for (uint32_t i = 0u; i < count; i++) {
+        char id[ZVP_LUT_ID_BYTES] = { 0 };
+        snprintf(id, sizeof(id), "%s-%u", prefix, (unsigned)i);
+        uint8_t *e = out + ZVP_LUT_BUNDLE_HEADER + (size_t)i * sz;
+        memcpy(e, id, sizeof(id));
+        const uint32_t ecrc = zvp_lut_crc32(e, sz - 4u);
+        memcpy(e + sz - 4u, &ecrc, 4u);
+    }
+    const size_t body = ZVP_LUT_BUNDLE_HEADER + (size_t)count * sz;
+    const uint32_t crc = zvp_lut_crc32(out, body);
+    memcpy(out + body, &crc, 4u);
+    return body + 4u;
+}
+
+static void test_lut_shared_favorites(void)
+{
+    reset_mock_lut_hw_and_disk();
+    zvp_lut_platform_ops_t ops;
+    init_default_lut_ops(&ops);
+    static zvp_lut_ctx_t ctx;
+    static uint8_t set_a[ZVP_LUT_BUNDLE_MAX_BYTES], set_b[ZVP_LUT_BUNDLE_MAX_BYTES];
+    const size_t len_a = fav_test_make_set(set_a, 5u, "kodak-a");
+    const size_t len_b = fav_test_make_set(set_b, 60u, "kodak-b");
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_boot_activate(&ctx) == 0);
+
+    /* star one in the built-in set and adjust it */
+    bool fav = false;
+    zvp_lut_slot_packet_t want, got;
+    uint32_t s = fav_test_slot(&ctx, "fuji-nc");
+    assert(zvp_lut_select_slot(&ctx, s, true, true) == 0);
+    assert(zvp_lut_toggle_favorite(&ctx, s, &fav) == 0 && fav);
+    assert(ctx.extra_count == 0u && g_mock_lut_fav_writes[0] == 1u);
+    ctx.adjust[s].contrast = 3;
+    ctx.cfg_dirty = true; /* not saved yet when the set is switched */
+    memset(&want, 0, sizeof(want));
+    memset(&got, 0, sizeof(got));
+    assert(zvp_lut_get_base_slot_packet(&ctx, s, &want));
+    assert(zvp_lut_select_slot(&ctx, s, false, true) == 0);
+    static zvp_color_bank_t sent; /* what the image pipeline gets */
+    sent = g_mock_color_shm.banks[g_mock_color_shm.active_bank & 1u];
+    ctx.cfg_dirty = true;
+
+    /* another set: same look, same adjustment, listed under favourites only */
+    assert(zvp_lut_hot_import_bytes(&ctx, set_a, len_a, -1, false) == 0);
+    assert(ctx.num_slots == 7u && ctx.extra_count == 1u && ctx.active_sel == 1u);
+    s = fav_test_slot(&ctx, "fuji-nc");
+    assert(s == 6u && zvp_lut_is_favorite(&ctx, s) && ctx.adjust[s].contrast == 3);
+    assert(zvp_lut_slot_category(&ctx, s) == ZVP_LUT_CAT_FAV);
+    assert(zvp_lut_get_base_slot_packet(&ctx, s, &got));
+    got.slot_idx = want.slot_idx; /* its place in the list is all that may differ */
+    assert(memcmp(&want, &got, sizeof(want)) == 0);
+    assert(zvp_lut_select_slot(&ctx, s, true, true) == 0 && ctx.active_sel == s);
+    {
+        zvp_color_bank_t here = g_mock_color_shm.banks[g_mock_color_shm.active_bank & 1u];
+        here.generation = sent.generation; /* counts updates */
+        assert(memcmp(&here, &sent, sizeof(sent)) == 0);
+    }
+
+    /* star one here too, change the first, then a third set and a restart */
+    assert(zvp_lut_toggle_favorite(&ctx, 2u, &fav) == 0 && fav);
+    ctx.adjust[s].contrast = -2;
+    ctx.cfg_dirty = true;
+    assert(zvp_lut_hot_import_bytes(&ctx, set_b, len_b, -1, false) == 0);
+    assert(ctx.num_slots == 63u && ctx.extra_count == 2u && zvp_lut_favorite_count(&ctx) == 2u);
+    s = fav_test_slot(&ctx, "fuji-nc");
+    assert(ctx.adjust[s].contrast == -2);
+    assert(zvp_lut_select_slot(&ctx, s, true, true) == 0);
+    const uint32_t writes = g_mock_lut_fav_writes[0];
+    static zvp_lut_ctx_t boot;
+    zvp_lut_init(&boot, &ops);
+    assert(zvp_lut_load_bundle_and_cfg(&boot) == 0);
+    assert(boot.num_slots == 63u && boot.extra_count == 2u && boot.active_sel == s && boot.adjust[s].contrast == -2);
+    assert(g_mock_lut_fav_writes[0] == writes); /* nothing changed, nothing written */
+    assert(zvp_lut_adjacent_favorite(&boot, 1) == fav_test_slot(&boot, "kodak-a-1"));
+
+    /* un-star a foreign one: it stays usable now, is gone next time; star it again works */
+    assert(zvp_lut_toggle_favorite(&boot, s, &fav) == 0 && !fav);
+    assert(zvp_lut_slot_category(&boot, s) == ZVP_LUT_CAT_FUJI);
+    assert(zvp_lut_toggle_favorite(&boot, s, &fav) == 0 && fav);
+    assert(zvp_lut_toggle_favorite(&boot, s, &fav) == 0 && !fav);
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_load_bundle_and_cfg(&ctx) == 0);
+    assert(fav_test_slot(&ctx, "fuji-nc") == 0u && ctx.extra_count == 1u && ctx.active_sel == 0u);
+
+    /* damaged files: no extras, no crash; the set itself still works */
+    g_mock_lut_fav_disk[0][200] ^= 0x5Au;
+    g_mock_lut_fav_disk[1][20] ^= 0x5Au;
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_load_bundle_and_cfg(&ctx) == 0 && ctx.num_slots == 61u && ctx.extra_count == 0u);
+
+    /* its own set brings a lost look back */
+    assert(zvp_lut_hot_import_bytes(&ctx, set_a, len_a, -1, false) == 0 && ctx.extra_count == 0u);
+    assert(zvp_lut_hot_import_bytes(&ctx, set_b, len_b, -1, false) == 0 && ctx.extra_count == 1u);
+
+    /* more favourites than are kept: the slot table never overflows */
+    for (uint32_t i = 1u; i <= 60u; i++) assert(zvp_lut_toggle_favorite(&ctx, i, &fav) == 0 && fav);
+    const size_t len_c = fav_test_make_set(set_a, 67u, "kodak-c");
+    assert(zvp_lut_hot_import_bytes(&ctx, set_a, len_c, -1, false) == 0);
+    assert(ctx.extra_count == ZVP_LUT_FAV_KEEP && ctx.num_slots == 68u + ZVP_LUT_FAV_KEEP && ctx.num_slots <= ZVP_LUT_NUM_SLOTS);
+    assert(zvp_lut_get_base_slot_packet(&ctx, ctx.num_slots - 1u, &got));
+
+    assert(zvp_lut_full_reset(&ctx) == 0);
+    assert(ctx.extra_count == 0u && ctx.num_slots == 68u && g_mock_lut_fav_len[0] == 0u && g_mock_lut_fav_len[1] == 0u);
+    printf("  [OK] test_lut_shared_favorites\n");
+}
+
+#if ZVP_FEAT_FILE_SHARE
+/* ---- filters from the web page ---- */
+static const char *g_lr_block = NULL;
+static uint32_t g_lr_before = 0u, g_lr_after = 0u;
+static const char *lr_test_blocked(void *u) { (void)u; return g_lr_block; }
+static int lr_test_select(void *u, uint32_t s) { return zvp_lut_select_slot((zvp_lut_ctx_t *)u, s, false, true); }
+static void lr_test_before(void *u, zvp_lr_op_t op) { (void)u; (void)op; g_lr_before++; }
+static void lr_test_after(void *u, zvp_lr_op_t op) { (void)u; (void)op; g_lr_after++; }
+
+/* a small memory card */
+typedef struct lr_file { char path[ZVP_LUT_SD_PATH_LEN]; size_t len; uint8_t b[ZVP_LUT_BUNDLE_MAX_BYTES]; } lr_file_t;
+static lr_file_t g_card[16];
+static bool g_card_in = true, g_card_fat32 = false;
+static int g_card_ops_left = -1;       /* >= 0: the power goes after this many writes and removals */
+static int g_card_bad_write = 0;       /* > 0: this write (counted down) stores a wrong byte */
+
+static lr_file_t *card_find(const char *path)
+{
+    for (uint32_t i = 0u; g_card_in && i < 16u; i++) {
+        if (g_card[i].path[0] && strcasecmp(g_card[i].path, path) == 0) return &g_card[i];
+    }
+    return NULL;
+}
+static bool card_name_bad(const char *path)
+{
+    const char *dot = strrchr(path, '.');
+    return g_card_fat32 && (!dot || strlen(dot) > 4u || dot - (strrchr(path, '/') + 1) > 8);
+}
+static bool card_power(void)
+{
+    if (g_card_ops_left == 0) return false;
+    if (g_card_ops_left > 0) g_card_ops_left--;
+    return true;
+}
+static int card_scan(zvp_lut_sd_item_t *out, uint32_t max, uint32_t *n)
+{
+    *n = 0u;
+    for (uint32_t i = 0u; g_card_in && i < 16u && *n < max; i++) {
+        uint32_t c = 0u;
+        if (!g_card[i].path[0] || zvp_lut_validate_bundle(g_card[i].b, g_card[i].len, &c, NULL) != 0) continue;
+        zvp_lut_sd_item_t *it = &out[(*n)++];
+        memset(it, 0, sizeof(*it));
+        snprintf(it->path, sizeof(it->path), "%s", g_card[i].path);
+        snprintf(it->name, sizeof(it->name), "%.60s", strrchr(g_card[i].path, '/') + 1);
+        it->size = (uint32_t)g_card[i].len;
+        it->content = zvp_lut_content_id(g_card[i].b, g_card[i].len);
+        it->look_count = (uint8_t)c;
+    }
+    return 0;
+}
+static int card_read(const char *path, void *buf, size_t cap, size_t *out_len)
+{
+    if (card_name_bad(path)) return ZVP_FSYS_ERR_INVALID_PATH;
+    const lr_file_t *f = card_find(path);
+    if (!f) return -ENOENT;
+    memcpy(buf, f->b, f->len < cap ? f->len : cap);
+    if (f->len > cap) return -EFBIG;
+    *out_len = f->len;
+    return 0;
+}
+static char card_drive(void *u) { (void)u; return g_card_in ? 'A' : (char)0; }
+static int card_write(void *u, const char *dir, const char *path, const void *buf, size_t len)
+{
+    (void)u;
+    (void)dir;
+    if (card_name_bad(path)) return ZVP_FSYS_ERR_INVALID_PATH;
+    if (!g_card_in || !card_power()) return -EIO;
+    lr_file_t *f = card_find(path);
+    assert(!f); /* opening an existing file may not shorten it, so it must be removed first */
+    for (uint32_t i = 0u; !f && i < 16u; i++) if (!g_card[i].path[0]) f = &g_card[i];
+    if (!f) return -ENOSPC;
+    snprintf(f->path, sizeof(f->path), "%s", path);
+    memcpy(f->b, buf, len);
+    f->len = len;
+    if (g_card_bad_write > 0 && --g_card_bad_write == 0) f->b[len / 2u] ^= 1u;
+    return 0;
+}
+static int card_remove(void *u, const char *path)
+{
+    (void)u;
+    lr_file_t *f = card_find(path);
+    if (!f || !card_power()) return -EIO;
+    f->path[0] = '\0';
+    return 0;
+}
+static uint32_t card_files(void)
+{
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < 16u; i++) n += g_card[i].path[0] ? 1u : 0u;
+    return n;
+}
+
+typedef struct lr_test_web {
+    volatile bool stop;
+    volatile bool finished;
+    bool pics;
+    zvp_lr_req_t req;
+    uint8_t *buf;
+    size_t   len;
+    bool     ok;
+} lr_test_web_t;
+
+static void *lr_test_thread(void *arg)
+{
+    lr_test_web_t *w = (lr_test_web_t *)arg;
+    if (w->pics) w->len = zvp_lr_pics(0u, 200u, w->buf, 128u * 1024u, &w->stop);
+    else w->ok = zvp_lr_call(&w->req, &w->stop);
+    __atomic_store_n(&w->finished, true, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void test_look_remote(void)
+{
+    reset_mock_lut_hw_and_disk();
+    zvp_lut_platform_ops_t ops;
+    init_default_lut_ops(&ops);
+    static zvp_lut_ctx_t ctx;
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_boot_activate(&ctx) == 0);
+    g_mock_lut_sd_disk_len = fav_test_make_set(g_mock_lut_sd_disk, 50u, "a\"b\\c");
+    const zvp_lr_ops_t lops = { &ctx, lr_test_blocked, lr_test_select, lr_test_before, lr_test_after,
+                                NULL, NULL, NULL };
+    static char out[128u * 1024u];
+    zvp_lr_req_t r;
+#define LR(o) (memset(&r, 0, sizeof(r)), r.op = (o), r.out = out, r.cap = sizeof(out))
+#define LR_ID(x) snprintf(r.id, sizeof(r.id), "%s", (x))
+
+    LR(ZVP_LR_LIST);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(r.len > 0u && r.len == strlen(out) && strstr(out, "\"id\":\"fuji-nc\"") && g_lr_after == 0u);
+    /* an answer that does not fit is refused, never cut */
+    r.cap = 200u;
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(r.len == 0u);
+
+    LR(ZVP_LR_SELECT);
+    LR_ID("fuji-nc");
+    zvp_lr_run(&ctx, &lops, &r);
+    const uint32_t s = fav_test_slot(&ctx, "fuji-nc");
+    assert(ctx.active_sel == s && strstr(out, "\"ok\":true") && strstr(out, "\"id\":\"fuji-nc\""));
+    LR(ZVP_LR_PARAM);
+    LR_ID("fuji-nc");
+    r.param = ZVP_LUT_PARAM_CONTRAST;
+    r.value = 3;
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(ctx.adjust[s].contrast == 3 && strstr(out, "\"edited\":1"));
+    r.value = 9999; /* kept inside the range */
+    zvp_lr_run(&ctx, &lops, &r);
+    int lo = 0, hi = 0;
+    assert(zvp_lut_get_param_bounds(&ctx, ZVP_LUT_PARAM_CONTRAST, NULL, &lo, &hi, NULL, NULL) == 0);
+    assert(ctx.adjust[s].contrast == hi);
+    r.param = ZVP_LR_PARAMS; /* no such setting */
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"err\":\"failed\""));
+    r.param = ZVP_LUT_PARAM_CONTRAST;
+    r.value = 1;
+    LR_ID("fuji-cc"); /* not the one that is on */
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"err\":\"gone\"") && ctx.adjust[s].contrast == hi);
+    LR(ZVP_LR_RESET);
+    LR_ID("fuji-nc");
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(!zvp_lut_slot_is_modified(&ctx, s) && strstr(out, "\"edited\":0"));
+
+    LR(ZVP_LR_FAVORITE);
+    LR_ID("fuji-nc");
+    r.value = 1;
+    zvp_lr_run(&ctx, &lops, &r);
+    zvp_lr_run(&ctx, &lops, &r); /* asking twice does not take it off again */
+    assert(zvp_lut_is_favorite(&ctx, s) && ctx.favorite_count == 1u);
+
+    g_lr_block = "rec";
+    const uint32_t before = g_lr_before;
+    LR(ZVP_LR_SELECT); /* "" = no filter */
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"err\":\"rec\"") && ctx.active_sel == s && g_lr_before == before);
+    g_lr_block = NULL;
+
+    /* only sets that the camera lists can be loaded */
+    LR(ZVP_LR_LOAD_SET);
+    snprintf(r.path, sizeof(r.path), "B:/ZVP/other.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"err\":\"gone\"") && fav_test_slot(&ctx, "fuji-cc") != 0u);
+    LR(ZVP_LR_SETS);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "B:/ZVP/custom_pack.zplook") && strstr(out, "\"builtin\":1"));
+    LR(ZVP_LR_LOAD_SET);
+    snprintf(r.path, sizeof(r.path), "B:/ZVP/custom_pack.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"ok\":true") && ctx.num_slots == 52u && ctx.extra_count == 1u);
+    LR(ZVP_LR_LIST);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"id\":\"a\\\"b\\\\c-0\"") && strstr(out, "\"id\":\"fuji-nc\""));
+
+    /* pictures: asked for on a web thread, answered here */
+    static uint8_t pics[128u * 1024u];
+    lr_test_web_t w;
+    memset(&w, 0, sizeof(w));
+    w.pics = true;
+    w.buf = pics;
+    pthread_t th;
+    assert(pthread_create(&th, NULL, lr_test_thread, &w) == 0);
+    while (!__atomic_load_n(&w.finished, __ATOMIC_ACQUIRE)) {
+        zvp_lr_serve(&ctx, &lops);
+        usleep(500);
+    }
+    pthread_join(th, NULL);
+    uint32_t n = 0u;
+    memcpy(&n, pics + 4, 4u);
+    assert(n == ZVP_LR_PICS_PER_CALL && w.len == 8u + n * ZVP_LR_PIC_BYTES);
+    assert(memcmp(pics + 8, pics + 8 + ZVP_LR_PIC_BYTES, ZVP_LR_PIC_BYTES) != 0);
+
+    /* sharing stops while a request waits: it ends at once and leaves nothing behind */
+    memset(&w, 0, sizeof(w));
+    w.req.op = ZVP_LR_STATE;
+    w.req.out = out;
+    w.req.cap = sizeof(out);
+    assert(pthread_create(&th, NULL, lr_test_thread, &w) == 0);
+    while (!zvp_lr_pending()) usleep(500);
+    w.stop = true;
+    pthread_join(th, NULL);
+    assert(!w.ok && !zvp_lr_pending());
+    zvp_lr_serve(&ctx, &lops);
+#undef LR
+#undef LR_ID
+    printf("  [OK] test_look_remote\n");
+}
+#endif
+
+#if ZVP_FEAT_FILE_SHARE
+/* sets saved, replaced and deleted from the web page */
+static void test_look_remote_files(void)
+{
+    reset_mock_lut_hw_and_disk();
+    zvp_lut_platform_ops_t ops;
+    init_default_lut_ops(&ops);
+    ops.scan_sd_bundles = card_scan;
+    ops.read_sd_file = card_read;
+    static zvp_lut_ctx_t ctx;
+    zvp_lut_init(&ctx, &ops);
+    assert(zvp_lut_boot_activate(&ctx) == 0);
+    const zvp_lr_ops_t lops = { &ctx, lr_test_blocked, lr_test_select, lr_test_before, lr_test_after,
+                                card_drive, card_write, card_remove };
+    static uint8_t a[ZVP_LUT_BUNDLE_MAX_BYTES], b[ZVP_LUT_BUNDLE_MAX_BYTES];
+    size_t la = fav_test_make_set(a, 5u, "one");
+    const size_t lb = fav_test_make_set(b, 5u, "two"); /* same size as a */
+    /* the stored accuracy, and new checksums */
+    uint32_t sz = rd_le32_test(a + 16);
+    uint8_t *e = a + ZVP_LUT_BUNDLE_HEADER + sz;
+    e[ZVP_LUT_ENTRY_ACCURACY] = 19u;
+    e[ZVP_LUT_ENTRY_ACCURACY + 1u] = 24u;
+    wr_le32_test(e + sz - 4u, zvp_lut_crc32(e, sz - 4u));
+    wr_le32_test(a + la - 4u, zvp_lut_crc32(a, la - 4u));
+    static char out[256u * 1024u];
+    zvp_lr_req_t r;
+#define LR(o) (memset(&r, 0, sizeof(r)), r.op = (o), r.out = out, r.cap = sizeof(out))
+#define SAVE(n, p, d, l) (LR(ZVP_LR_SAVE_SET), snprintf(r.name, sizeof(r.name), "%s", n), \
+                          snprintf(r.path, sizeof(r.path), "%s", p), r.in = d, r.in_len = l, zvp_lr_run(&ctx, &lops, &r))
+#define ERR(x) assert(strstr(out, "\"err\":\"" x "\""))
+
+    SAVE("My films", "", a, la);
+    ERR("");
+    assert(strstr(out, "\"path\":\"A:/ZVP/My films.zplook\"}") && card_files() == 1u);
+    SAVE("my FILMS", "", b, lb);
+    ERR("exists");
+    SAVE("../x", "", b, lb);
+    ERR("badname");
+    SAVE("", "", b, lb);
+    ERR("badname");
+    b[500] ^= 1u;
+    SAVE("Broken", "", b, lb);
+    ERR("badset");
+    b[500] ^= 1u;
+    SAVE("Other", "", b, lb);
+    ERR("");
+    assert(card_files() == 2u);
+
+    /* equal in size, but only the loaded one is marked as in use */
+    LR(ZVP_LR_LOAD_SET);
+    snprintf(r.path, sizeof(r.path), "A:/ZVP/Other.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    ERR("");
+    LR(ZVP_LR_SETS);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "Other.zplook\",\"count\":5,\"builtin\":0,\"on\":1") &&
+           strstr(out, "My films.zplook\",\"count\":5,\"builtin\":0,\"on\":0"));
+    LR(ZVP_LR_LOAD_SET);
+    snprintf(r.path, sizeof(r.path), "A:/ZVP/My films.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    LR(ZVP_LR_LIST);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, "\"builtin\":0") && strstr(out, "\"x\":0,\"q\":[19,24]}"));
+    uint8_t q[2];
+    assert(!zvp_lut_slot_accuracy(&ctx, 0u, q) && !zvp_lut_slot_accuracy(&ctx, 1u, q) &&
+           zvp_lut_slot_accuracy(&ctx, 2u, q) && !zvp_lut_slot_accuracy(&ctx, 9999u, q));
+    /* a starred one keeps its number in other sets */
+    assert(zvp_lut_toggle_favorite(&ctx, 2u, NULL) == 0);
+    assert(zvp_lut_hot_import_bytes(&ctx, b, lb, -1, false) == 0 && ctx.extra_count == 1u);
+    assert(zvp_lut_slot_accuracy(&ctx, 6u, q) && q[0] == 19u && !zvp_lut_slot_in_set(&ctx, 6u) && zvp_lut_slot_in_set(&ctx, 5u));
+
+    /* the file comes back unchanged; other files on the card cannot be read or touched */
+    LR(ZVP_LR_READ_SET);
+    snprintf(r.path, sizeof(r.path), "A:/ZVP/My films.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(r.len == la && memcmp(out, a, la) == 0);
+    static const char *const k_other[] = { "A:/DCIM/100MSDCF/DSC00001.JPG", "/etc/passwd", "__EMBEDDED__", "" };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        LR(ZVP_LR_READ_SET);
+        snprintf(r.path, sizeof(r.path), "%s", k_other[i]);
+        zvp_lr_run(&ctx, &lops, &r);
+        assert(r.len == 0u);
+        LR(ZVP_LR_DELETE_SET);
+        snprintf(r.path, sizeof(r.path), "%s", k_other[i]);
+        zvp_lr_run(&ctx, &lops, &r);
+        ERR("gone");
+        if (k_other[i][0]) {
+            SAVE("", k_other[i], b, lb);
+            ERR("gone");
+        }
+    }
+
+    /* replacing: whatever step the power goes at, the old or the new version is complete */
+    static lr_file_t keep[16];
+    memcpy(keep, g_card, sizeof(keep));
+    const size_t lc = fav_test_make_set(b, 3u, "new");
+    for (int left = 0; left <= 4; left++) {
+        memcpy(g_card, keep, sizeof(keep));
+        g_card_ops_left = left;
+        SAVE("", "A:/ZVP/My films.zplook", b, lc);
+        g_card_ops_left = -1;
+        uint32_t whole = 0u;
+        for (uint32_t i = 0u; i < 16u; i++) {
+            if (!g_card[i].path[0]) continue;
+            if (g_card[i].len == la && memcmp(g_card[i].b, a, la) == 0) whole++;
+            if (g_card[i].len == lc && memcmp(g_card[i].b, b, lc) == 0) whole++;
+        }
+        assert(whole >= 1u);
+        if (left < 2) ERR("nosave");
+        if (left == 2) ERR("spare");
+        if (left == 4) {
+            ERR("");
+            assert(card_files() == 2u && card_find("A:/ZVP/My films.zplook")->len == lc);
+        }
+    }
+    /* a card that stores a wrong byte is noticed; the old file is still there */
+    memcpy(g_card, keep, sizeof(keep));
+    g_card_bad_write = 1;
+    SAVE("", "A:/ZVP/My films.zplook", b, lc);
+    ERR("nosave");
+    assert(card_files() == 2u && card_find("A:/ZVP/My films.zplook")->len == la);
+    g_card_bad_write = 1;
+    SAVE("Third", "", b, lc);
+    ERR("nosave");
+    assert(card_files() == 2u);
+
+    g_lr_block = "rec";
+    SAVE("Third", "", b, lc);
+    ERR("rec");
+    LR(ZVP_LR_DELETE_SET);
+    snprintf(r.path, sizeof(r.path), "A:/ZVP/Other.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    ERR("rec");
+    g_lr_block = NULL;
+    assert(card_files() == 2u);
+    LR(ZVP_LR_DELETE_SET);
+    snprintf(r.path, sizeof(r.path), "A:/ZVP/Other.zplook");
+    zvp_lr_run(&ctx, &lops, &r);
+    ERR("");
+    assert(card_files() == 1u);
+
+    /* a card that only takes short names */
+    g_card_fat32 = true;
+    memset(g_card, 0, sizeof(g_card));
+    SAVE("My film-stocks", "", b, lc);
+    ERR("");
+    assert(card_find("A:/ZVP/MYFILMST.ZPL"));
+    SAVE("My film stocks 2", "", b, lc);
+    ERR("");
+    assert(card_find("A:/ZVP/MYFILMS1.ZPL"));
+    SAVE("", "A:/ZVP/MYFILMST.ZPL", a, la);
+    ERR("");
+    assert(card_find("A:/ZVP/MYFILMST.ZPL")->len == la && card_files() == 2u);
+    g_card_fat32 = false;
+
+    /* no more sets than the camera can list; no card */
+    char nm[16];
+    uint32_t made = 0u;
+    for (; made < 14u; made++) {
+        snprintf(nm, sizeof(nm), "n%u", (unsigned)made);
+        SAVE(nm, "", b, lc);
+        if (!strstr(out, "\"err\":\"\"")) break;
+    }
+    ERR("many");
+    LR(ZVP_LR_SETS);
+    zvp_lr_run(&ctx, &lops, &r);
+    assert(strstr(out, nm) == NULL && strstr(out, "\"builtin\":1"));
+    g_card_in = false;
+    SAVE("Third", "", b, lc);
+    ERR("nocard");
+    g_card_in = true;
+    memset(g_card, 0, sizeof(g_card));
+#undef LR
+#undef SAVE
+#undef ERR
+    printf("  [OK] test_look_remote_files\n");
+}
+#endif
 
 static void test_lut_core_and_bundle(void)
 {
@@ -12354,6 +12917,11 @@ int main(void)
 #endif
 #if ZVP_FEAT_LUT
     test_lut_grid();
+    test_lut_shared_favorites();
+#if ZVP_FEAT_FILE_SHARE
+    test_look_remote();
+    test_look_remote_files();
+#endif
 #endif
 #if ZVP_FEAT_FILTER_LOG
     test_filter_log_pipeline();

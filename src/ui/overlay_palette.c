@@ -14,8 +14,8 @@ typedef struct zvp_pal_overlay_ctx {
     lv_obj_t *pal_axis_lbls[4];
     lv_obj_t *pal_dot;
     lv_obj_t *pal_picker_win;
-    lv_obj_t *pal_picker_btns[ZVP_LUT_NUM_SLOTS];
-    uint8_t   pal_picker_slots[ZVP_LUT_NUM_SLOTS];
+    lv_obj_t *pal_picker_btns[ZVP_LUT_LIST_ROWS];
+    uint8_t   pal_picker_slots[ZVP_LUT_LIST_ROWS];
     uint8_t   pal_picker_count;
     bool      pal_picker_open;
     bool      pal_vis_valid;
@@ -148,18 +148,18 @@ static void sync_pal_picker_list(const zvp_runtime_t *rt)
 
     uint32_t cnt = 0u;
     s_pal.pal_picker_slots[cnt++] = 0u; /* 原厂 */
-    for (uint32_t i = 1u; i < nslots && cnt < ZVP_LUT_NUM_SLOTS; i++) {
+    for (uint32_t i = 1u; i < nslots && cnt < ZVP_LUT_LIST_ROWS; i++) {
         if (zvp_lut_is_favorite(&rt->lut, i)) {
             s_pal.pal_picker_slots[cnt++] = (uint8_t)i;
         }
     }
     s_pal.pal_picker_count = (uint8_t)cnt;
     uint32_t display_rows = cnt;
-    if (cnt == 1u && display_rows < ZVP_LUT_NUM_SLOTS) {
+    if (cnt == 1u && display_rows < ZVP_LUT_LIST_ROWS) {
         s_pal.pal_picker_slots[display_rows++] = 0xFFu; /* 无收藏占位提示 */
     }
 
-    for (uint32_t r = 0u; r < ZVP_LUT_NUM_SLOTS; r++) {
+    for (uint32_t r = 0u; r < ZVP_LUT_LIST_ROWS; r++) {
         lv_obj_t *pb = s_pal.pal_picker_btns[r];
         if (!pb) continue;
         if (r >= display_rows) {
@@ -542,7 +542,7 @@ void zvp_ui_overlay_palette_build(zvp_ui_t *ui, lv_obj_t *scr)
     lv_obj_add_flag(s_pal.pal_picker_win, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(s_pal.pal_picker_win, LV_OBJ_FLAG_CLICKABLE);
 
-    for (uint32_t i = 0u; i < ZVP_LUT_NUM_SLOTS; i++) {
+    for (uint32_t i = 0u; i < ZVP_LUT_LIST_ROWS; i++) {
         lv_obj_t *pb = lv_button_create(s_pal.pal_picker_win);
         lv_obj_set_size(pb, ZVP_PAL_PICKER_W - 6, 40);
         zvp_ui_style_frameless_item(pb);

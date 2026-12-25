@@ -3,6 +3,9 @@
 #include "zvp_runtime.h"
 #include "hal/zvp_hal.h"
 #include "ui/zvp_ui_internal.h"
+#if ZVP_FEAT_LUT && ZVP_FEAT_FILE_SHARE
+#include "zvp_look_remote.h"
+#endif
 #if ZVP_FEAT_PB_FOCUS
 #include "zvp_pb_focus.h"
 #endif
@@ -777,10 +780,88 @@ static int mod_share_init(zvp_runtime_t *rt, uint32_t c1_code)
     return 0;
 }
 
+#if ZVP_FEAT_LUT && !defined(ZVP_HOST_TEST)
+/* The Filters tab of the web page: same rules as the camera's own filter controls. */
+static const char *look_web_blocked(void *user)
+{
+    zvp_runtime_t *rt = (zvp_runtime_t *)user;
+    if (zvp_hal_is_movie_recording()) return "rec";
+#if ZVP_FEAT_FILM_BRACKET
+    if (zvp_fbrk_is_active(&rt->fbrk)) return "busy";
+#endif
+    return rt->guard_cleared && !zvp_runtime_is_power_quiescing() ? NULL : "busy";
+}
+
+static int look_web_select(void *user, uint32_t slot)
+{
+    zvp_runtime_t *rt = (zvp_runtime_t *)user;
+    if (rt->lut.active_sel > 0u) rt->lut_last_nonzero_sel = rt->lut.active_sel;
+    zvp_ui_lut_trigger_preview_slot(rt, slot, false, "web");
+    return rt->lut.active_sel == slot ? 0 : -1;
+}
+
+static void look_web_before(void *user, zvp_lr_op_t op)
+{
+    zvp_runtime_t *rt = (zvp_runtime_t *)user;
+    /* The drawer and the picker keep their own list of filters: close them first. */
+    if ((op >= ZVP_LR_LOAD_SET || op == ZVP_LR_FAVORITE) && rt->input.lut_drawer_open) {
+        zvp_ui_lut_drawer_close(rt, "web");
+    }
+}
+
+static void look_web_after(void *user, zvp_lr_op_t op)
+{
+    zvp_runtime_t *rt = (zvp_runtime_t *)user;
+    if (op == ZVP_LR_PARAM || op == ZVP_LR_RESET) {
+        rt->lut.cfg_dirty = true;
+        rt->lut_cfg_dirty_ms = zvp_monotonic_ms(); /* saved once it stays unchanged */
+    }
+    zvp_ui_sync_overlay(&rt->ui);
+}
+
+/* Photos live on A:, so a new set goes there too. */
+static char look_web_card(void *user)
+{
+    (void)user;
+    return (zvp_hal_get_mount_drives() & 1u) != 0u ? 'A' : (char)0;
+}
+
+static int look_web_write(void *user, const char *dir, const char *path, const void *buf, size_t len)
+{
+    (void)user;
+    return zvp_hal_write_sd_file(dir, path, buf, len);
+}
+
+static int look_web_remove(void *user, const char *path)
+{
+    (void)user;
+    return zvp_hal_remove_sd_file(path);
+}
+
+static void look_web_serve(zvp_runtime_t *rt)
+{
+    if (!zvp_lr_pending()) return;
+    const zvp_lr_ops_t ops = {
+        .user = rt,
+        .blocked = look_web_blocked,
+        .select = look_web_select,
+        .before = look_web_before,
+        .after = look_web_after,
+        .card = look_web_card,
+        .write_file = look_web_write,
+        .remove_file = look_web_remove,
+    };
+    zvp_lr_serve(&rt->lut, &ops);
+}
+#endif
+
 static bool mod_share_tick(zvp_runtime_t *rt, uint64_t now_ms,
                            bool *out_need_ui_refresh, bool *out_need_overlay_sync)
 {
     (void)out_need_overlay_sync;
+#if ZVP_FEAT_LUT && !defined(ZVP_HOST_TEST)
+    look_web_serve(rt);
+#endif
 #if !defined(ZVP_HOST_TEST)
     if (rt->share.state == ZVP_SHARE_OFF && !rt->share.desired_enabled && !rt->share.busy) {
         zvp_share_plat_on_resume();
@@ -800,6 +881,15 @@ static bool mod_share_tick(zvp_runtime_t *rt, uint64_t now_ms,
     }
     return false;
 }
+
+#if ZVP_FEAT_LUT
+static bool mod_share_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
+{
+    (void)rt;
+    (void)now_ms;
+    return zvp_lr_pending();
+}
+#endif
 
 static void mod_share_on_resume(zvp_runtime_t *rt, const char *reason)
 {
@@ -850,6 +940,9 @@ static const zvp_module_t k_mod_share = {
     .name             = "file_share",
     .init             = mod_share_init,
     .tick             = mod_share_tick,
+#if ZVP_FEAT_LUT
+    .needs_fast_tick  = mod_share_needs_fast_tick,
+#endif
     .on_resume        = mod_share_on_resume,
     .on_power_quiesce = mod_share_power_quiesce,
     .reset_factory    = mod_share_reset_factory,
