@@ -937,6 +937,42 @@ int zvp_runtime_sync_zoom_backup(void)
 #define ZVP_DIAL_LEAVE_WINDOW_MS 10000u
 #define ZVP_DIAL_NATIVE_IAUTO 6
 
+/* 统一解析当前拍摄类别：优先采信原厂 0x01071D27 备份值；
+ * 若 FW 2.03 等场景下 backupRead 失败或与 movie_mode 不一致，在 ss->valid 时
+ * 按 ss->movie_mode 兜底推导 STILL/MOVIE，避免 env.category 恒为 UNKNOWN (#156)。 */
+static bool mode_dial_resolve_category(const zvp_shoot_state_t *ss,
+                                       uint8_t *out_category,
+                                       bool *out_bk_ok,
+                                       bool *out_mismatch,
+                                       uint8_t *out_bk_cat)
+{
+    if (out_category) *out_category = ZVP_DIAL_CATEGORY_UNKNOWN;
+    if (out_bk_ok) *out_bk_ok = false;
+    if (out_mismatch) *out_mismatch = false;
+    if (out_bk_cat) *out_bk_cat = ZVP_DIAL_CATEGORY_UNKNOWN;
+
+    uint8_t bk_cat = ZVP_DIAL_CATEGORY_UNKNOWN;
+    bool bk_ok = zvp_bridge_shoot_category_read(&bk_cat);
+    if (out_bk_ok) *out_bk_ok = bk_ok;
+    if (out_bk_cat) *out_bk_cat = bk_cat;
+
+    if (ss && ss->valid) {
+        bool consistent = bk_ok && (ss->movie_mode == (bk_cat != ZVP_DIAL_CATEGORY_STILL));
+        if (out_mismatch) *out_mismatch = bk_ok && !consistent;
+        uint8_t resolved = consistent
+                               ? bk_cat
+                               : (ss->movie_mode ? ZVP_DIAL_CATEGORY_MOVIE
+                                                 : ZVP_DIAL_CATEGORY_STILL);
+        if (out_category) *out_category = resolved;
+        return true;
+    }
+    if (bk_ok) {
+        if (out_category) *out_category = bk_cat;
+        return true;
+    }
+    return false;
+}
+
 static bool mode_dial_read_raw(void *user, int32_t *out_raw)
 {
     (void)user;
@@ -945,9 +981,11 @@ static bool mode_dial_read_raw(void *user, int32_t *out_raw)
     }
     /* The backup changes before the engine. Confirm AUTO after the model
      * reports its Intelligent Auto exposure value. */
-    uint8_t category;
+    zvp_shoot_state_t ss = {0};
+    zvp_bridge_read_shoot_state(&ss);
+    uint8_t category = ZVP_DIAL_CATEGORY_UNKNOWN;
     bool iauto = false;
-    if (zvp_bridge_shoot_category_read(&category) &&
+    if (mode_dial_resolve_category(&ss, &category, NULL, NULL, NULL) &&
         ((g_rt.mode_dial_leave_raw != 0 && g_rt.mode_dial_leave_category == category) ||
          (*out_raw == ZVP_DIAL_NATIVE_IAUTO &&
           zvp_bridge_shoot_iauto_read(category, &iauto) && iauto))) {
@@ -959,11 +997,19 @@ static bool mode_dial_read_raw(void *user, int32_t *out_raw)
 static bool mode_dial_apply_raw(void *user, int32_t raw)
 {
     (void)user;
-    uint8_t category;
-    if (!zvp_bridge_shoot_category_read(&category)) {
+    zvp_shoot_state_t ss = {0};
+    zvp_bridge_read_shoot_state(&ss);
+    uint8_t category = ZVP_DIAL_CATEGORY_UNKNOWN;
+    bool bk_ok = false;
+    bool mismatch = false;
+    if (!mode_dial_resolve_category(&ss, &category, &bk_ok, &mismatch, NULL)) {
         return false;
     }
     if (raw == ZVP_EXP_CODE_IAUTO) {
+        /* iAuto 提交涉及照片/视频/S&Q 区分，要求真实备份值一致 */
+        if (!bk_ok || mismatch) {
+            return false;
+        }
         int rc = zvp_bridge_shoot_auto_commit(category);
         zvp_logf("[mode_dial] iauto commit category=%u rc=%d", (unsigned)category, rc);
         if (rc >= 0) {
@@ -1073,7 +1119,10 @@ static void mode_dial_leave_iauto_step(uint64_t now, const zvp_mode_dial_env_t *
 static bool mode_dial_read_category(void *user, uint8_t *out_category)
 {
     (void)user;
-    return zvp_bridge_shoot_category_read(out_category);
+    /* 与 runtime_step_mode_dial() 共用同一解析与兜底逻辑，避免二次复查把 ready 打回 0 (#156) */
+    zvp_shoot_state_t ss = {0};
+    zvp_bridge_read_shoot_state(&ss);
+    return mode_dial_resolve_category(&ss, out_category, NULL, NULL, NULL);
 }
 
 static bool mode_dial_read_pp(void *user, int *out_pp)
@@ -1128,15 +1177,28 @@ static void runtime_step_mode_dial(uint64_t now, bool *io_render_now)
     }
     zvp_mode_dial_env_t env = {.enabled = avail};
     zvp_shoot_state_t ss = {0};
+    bool bk_ok = false;
+    bool cat_mismatch = false;
+    uint8_t bk_cat = ZVP_DIAL_CATEGORY_UNKNOWN;
     if (avail) {
         zvp_bridge_read_shoot_state(&ss);
         env.interrupted = !ss.valid || ss.playback || ss.recording ||
                           in->menu_visible || in->lut_drawer_open ||
                           __atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE);
-        uint8_t category;
-        if (zvp_bridge_shoot_category_read(&category) &&
-            ss.movie_mode == (category != ZVP_DIAL_CATEGORY_STILL)) {
-            env.category = category;
+        uint8_t resolved_cat = ZVP_DIAL_CATEGORY_UNKNOWN;
+        if (mode_dial_resolve_category(&ss, &resolved_cat, &bk_ok, &cat_mismatch, &bk_cat)) {
+            env.category = resolved_cat;
+        }
+        if (ss.valid && (!bk_ok || cat_mismatch)) {
+            static uint8_t s_last_fb_sig = 0xFFu;
+            uint8_t fb_sig = (uint8_t)((bk_ok ? 1u : 0u) | (cat_mismatch ? 2u : 0u) |
+                                       ((bk_cat & 3u) << 2) | (ss.movie_mode ? 16u : 0u));
+            if (fb_sig != s_last_fb_sig) {
+                s_last_fb_sig = fb_sig;
+                zvp_logf("[mode_dial] category fallback: bk_ok=%d mismatch=%d bk_cat=%u mv=%d -> cat=%u",
+                         bk_ok ? 1 : 0, cat_mismatch ? 1 : 0, (unsigned)bk_cat,
+                         ss.movie_mode ? 1 : 0, (unsigned)env.category);
+            }
         }
         env.standby = !env.interrupted && !ss.camera_menu &&
                       env.category != ZVP_DIAL_CATEGORY_UNKNOWN;
@@ -1179,8 +1241,11 @@ static void runtime_step_mode_dial(uint64_t now, bool *io_render_now)
         static uint32_t s_ready_logs = 0u;
         if (s_ready_logs < 64u) {
             s_ready_logs++;
-            zvp_logf("[mode_dial] ready=%d en=%d avail=%d menu=%d pb=%d mv=%d rec=%d raw=%d gen=%u",
+            zvp_logf("[mode_dial] ready=%d en=%d avail=%d standby=%d intr=%d cat=%u bk_ok=%d "
+                     "mismatch=%d menu=%d pb=%d mv=%d rec=%d raw=%d gen=%u",
                      in->mode_dial_ready ? 1 : 0, enabled ? 1 : 0, avail ? 1 : 0,
+                     env.standby ? 1 : 0, env.interrupted ? 1 : 0, (unsigned)env.category,
+                     bk_ok ? 1 : 0, cat_mismatch ? 1 : 0,
                      ss.camera_menu ? 1 : 0, ss.playback ? 1 : 0, ss.movie_mode ? 1 : 0,
                      ss.recording ? 1 : 0, (int)g_rt.mode_dial.last_raw,
                      (unsigned)g_rt.mode_dial.generation);
