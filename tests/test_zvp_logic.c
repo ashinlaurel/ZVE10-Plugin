@@ -10161,6 +10161,9 @@ static void test_dexp_state_machine_and_fallback(void)
     assert(strcmp(oi.software, ZVP_DEXP_SOFTWARE_TAG) == 0);
     assert(oi.orientation == 1u);
 
+    /* RGB565 紧凑鬼影尺寸校验 */
+    assert(ctx.ghost_w > 0u && ctx.ghost_h > 0u);
+
     uint8_t *d1 = NULL, *d2 = NULL, *dout = NULL;
     int w1 = 0, h1 = 0, w2 = 0, h2 = 0, wo = 0, ho = 0;
     dexp_test_file_t *f1 = dx_mock_find(p1);

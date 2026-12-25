@@ -1760,6 +1760,7 @@ int zvp_bridge_init_dexp_ops(zvp_dexp_platform_ops_t *out_ops)
     out_ops->is_pose_active           = dexp_plat_is_pose_active;
     out_ops->alloc                    = dexp_plat_alloc;
     out_ops->free                     = dexp_plat_free;
+    out_ops->scan_jpeg_offsets        = zvp_hal_scan_sd_jpeg_offsets;
     out_ops->before_ghost_free        = zvp_ui_dexp_ghost_detach;
     out_ops->log_msg                  = dexp_plat_log;
 #endif
