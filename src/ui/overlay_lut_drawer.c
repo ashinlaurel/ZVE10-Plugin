@@ -475,6 +475,19 @@ static void close_drawer(zvp_runtime_t *rt, const char *src)
     zvp_ui_sync_overlay(&rt->ui);
 }
 
+void zvp_ui_lut_drawer_close(zvp_runtime_t *rt, const char *src)
+{
+    close_drawer(rt, src);
+}
+
+void zvp_ui_lut_drawer_set_list(uint8_t cat)
+{
+    if (cat >= ZVP_LUT_CAT_COUNT) return;
+    s_drw.sd_mode = false;
+    s_drw.cat = cat;
+    if (cat != ZVP_LUT_CAT_FAV) s_drw.last_brand_cat = cat;
+}
+
 static void toggle_cur_favorite(zvp_runtime_t *rt, uint32_t slot, const char *src)
 {
     if (!rt || slot == 0u || slot >= rt->lut.num_slots) return;
@@ -1179,12 +1192,17 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
         s_drw.fine_btns[i] = tile;
     }
 
+    zvp_ui_lut_grid_build(scr);
     zvp_ui_overlay_lut_drawer_sync(ui, zvp_runtime_get(), false);
 }
 
 void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
     if (!ui || !rt) return;
+    if (zvp_ui_lut_grid_active()) {
+        zvp_ui_lut_grid_on_open(ui, rt);
+        return;
+    }
     s_drw.sd_mode = false;
     s_drw.top_expanded = false;
     s_drw.ruler_open = false;
@@ -1215,6 +1233,10 @@ void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
 void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
     if (!ui || !rt || !s_drw.top_bar) return;
+    if (zvp_ui_lut_grid_active()) {
+        zvp_ui_lut_grid_refresh(ui, rt);
+        return;
+    }
 
     uint32_t nslots = (rt->lut.num_slots > 0u && rt->lut.num_slots <= ZVP_LUT_NUM_SLOTS)
                           ? rt->lut.num_slots
@@ -1448,7 +1470,12 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
 {
     if (!ui || !rt || !s_drw.top_bar) return;
 
-    if (!open) {
+    const bool grid = open && zvp_ui_lut_grid_active();
+    zvp_ui_lut_grid_sync(ui, rt, grid);
+    if (!open && !rt->input.lut_drawer_open) {
+        zvp_ui_lut_grid_request(false); /* the next opening is the drawer unless asked again */
+    }
+    if (!open || grid) {
         if (s_drw.drag_preview_pending) {
             (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), true);
         }
@@ -1503,6 +1530,9 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 {
     if (!ui || !rt || !rt->input.lut_drawer_open) {
         return false;
+    }
+    if (zvp_ui_lut_grid_active()) {
+        return zvp_ui_lut_grid_on_key(ui, rt, act_mask);
     }
     lv_obj_t *cur = ui->focused_obj;
     rebuild_visible_rows(&rt->lut);
@@ -1728,6 +1758,10 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms)
 {
+    if (rt && rt->input.lut_drawer_open && zvp_ui_lut_grid_active()) {
+        zvp_ui_lut_grid_tick(rt);
+        return;
+    }
     if (!rt || !rt->input.lut_drawer_open || !s_drw.drag_preview_pending) {
         return;
     }

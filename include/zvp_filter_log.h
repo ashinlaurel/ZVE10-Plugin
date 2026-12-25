@@ -16,7 +16,9 @@ extern "C" {
 
 #define ZVP_FLOG_CFG_PATH       "/setting/zvp/zvp_filter_log.cfg"
 #define ZVP_FLOG_CFG_MAGIC      0x464C4F47u /* "FLOG" */
-#define ZVP_FLOG_CFG_VERSION    1u
+/* 2: playback shows the film name from this record. An "off" saved by version 1
+ * is ignored once, so the record is on after the update; it can be turned off again. */
+#define ZVP_FLOG_CFG_VERSION    2u
 #define ZVP_FLOG_PATH_MAX       256u
 #define ZVP_FLOG_QUEUE_CAP      16u
 #define ZVP_FLOG_RECENT_DEDUP   4u
@@ -93,6 +95,11 @@ void zvp_filter_log_shutdown(zvp_filter_log_ctx_t *ctx);
 bool zvp_filter_log_toggle(zvp_filter_log_ctx_t *ctx);
 void zvp_filter_log_set_enabled(zvp_filter_log_ctx_t *ctx, bool enabled);
 int  zvp_filter_log_reset_factory(zvp_filter_log_ctx_t *ctx);
+/* The look in use now. */
+bool zvp_filter_log_snapshot(zvp_filter_log_ctx_t *ctx, zvp_filter_log_snap_t *out);
+/* A finished video: snap is what was in use when it started. */
+bool zvp_filter_log_add_clip(zvp_filter_log_ctx_t *ctx, const char *path,
+                             const zvp_filter_log_snap_t *snap, uint64_t now_ms);
 bool zvp_filter_log_tick(zvp_filter_log_ctx_t *ctx, uint64_t now_ms);
 
 #ifdef __cplusplus

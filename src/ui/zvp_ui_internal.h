@@ -338,6 +338,15 @@ void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt);
 void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);
 bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act_mask);
 void zvp_ui_overlay_lut_drawer_reset_state(void);
+void zvp_ui_lut_drawer_close(zvp_runtime_t *rt, const char *src);
+void zvp_ui_lut_drawer_set_list(uint8_t cat);
+/* Full-screen filter picker, a view of the drawer (overlay_lut_grid.c). */
+void zvp_ui_lut_grid_build(lv_obj_t *scr);
+void zvp_ui_lut_grid_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);
+void zvp_ui_lut_grid_on_open(zvp_ui_t *ui, zvp_runtime_t *rt);
+void zvp_ui_lut_grid_refresh(zvp_ui_t *ui, zvp_runtime_t *rt);
+bool zvp_ui_lut_grid_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act);
+void zvp_ui_lut_grid_tick(zvp_runtime_t *rt);
 void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel,
                                      bool flush_now, const char *src);
 #endif

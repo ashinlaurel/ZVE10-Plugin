@@ -535,14 +535,37 @@ static int mod_filter_log_init(zvp_runtime_t *rt, uint32_t c1_code)
     (void)c1_code;
     zvp_filter_log_ops_t fops;
     zvp_bridge_init_filter_log_ops(&fops);
+    zvp_pb_tag_ops_t tops;
+    zvp_bridge_init_pb_tag_ops(&tops);
+    (void)zvp_pb_tag_init(&rt->pb_tag, &tops);
     return zvp_filter_log_init(&rt->flog, &fops);
 }
 
 static bool mod_filter_log_tick(zvp_runtime_t *rt, uint64_t now_ms,
                                 bool *out_need_ui_refresh, bool *out_need_overlay_sync)
 {
-    (void)out_need_overlay_sync;
+    const uint32_t before = rt->flog.recorded_count;
     bool hit = zvp_filter_log_tick(&rt->flog, now_ms);
+#if ZVP_FEAT_VIDEO_META
+    /* Videos: the look when recording starts, written once the clip has a name. */
+    rt->video_meta.track_clips = rt->flog.enabled;
+    if (rt->video_meta.finished_clip[0]) {
+        hit = zvp_filter_log_add_clip(&rt->flog, rt->video_meta.finished_clip,
+                                      &rt->clip_snap, now_ms) || hit;
+        rt->video_meta.finished_clip[0] = '\0';
+    }
+    if (rt->video_meta.clip_started) {
+        rt->video_meta.clip_started = false;
+        (void)zvp_filter_log_snapshot(&rt->flog, &rt->clip_snap);
+    }
+#endif
+    if (rt->flog.recorded_count != before) {
+        zvp_pb_tag_refresh(&rt->pb_tag);
+    }
+    if (zvp_pb_tag_tick(&rt->pb_tag, rt->flog.enabled, now_ms) &&
+        out_need_overlay_sync) {
+        *out_need_overlay_sync = true;
+    }
     if (hit && out_need_ui_refresh) {
         *out_need_ui_refresh = true;
     }
@@ -557,12 +580,20 @@ static int mod_filter_log_reset_factory(zvp_runtime_t *rt)
 static void mod_filter_log_shutdown(zvp_runtime_t *rt)
 {
     zvp_filter_log_shutdown(&rt->flog);
+    zvp_pb_tag_shutdown(&rt->pb_tag);
+}
+
+static bool mod_filter_log_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
+{
+    (void)now_ms;
+    return zvp_pb_tag_busy(&rt->pb_tag);
 }
 
 static const zvp_module_t k_mod_filter_log = {
     .name          = "filter_log",
     .init          = mod_filter_log_init,
     .tick          = mod_filter_log_tick,
+    .needs_fast_tick = mod_filter_log_needs_fast_tick,
     .reset_factory = mod_filter_log_reset_factory,
     .shutdown      = mod_filter_log_shutdown,
 };
@@ -1428,6 +1459,18 @@ static void recbtn_toggle_drawer(zvp_runtime_t *rt)
     zvp_runtime_handle_action_mask(ZVP_ACT_TOGGLE_LUT_DRAWER);
 }
 
+/* Closed: opens the picker. Drawer open: changes to the picker. Picker open: closes. */
+static void recbtn_toggle_grid(zvp_runtime_t *rt)
+{
+    if (rt->input.lut_drawer_open && !zvp_ui_lut_grid_active()) {
+        recbtn_toggle_drawer(rt);
+    }
+    if (!rt->input.lut_drawer_open) {
+        zvp_ui_lut_grid_request(true);
+    }
+    recbtn_toggle_drawer(rt);
+}
+
 static void recbtn_run_filter_action(zvp_runtime_t *rt, zvp_recbtn_action_t action)
 {
 #if ZVP_FEAT_FILM_BRACKET
@@ -1437,6 +1480,10 @@ static void recbtn_run_filter_action(zvp_runtime_t *rt, zvp_recbtn_action_t acti
 #endif
     if (action == ZVP_RECBTN_FILTER_DRAWER) {
         recbtn_toggle_drawer(rt);
+        return;
+    }
+    if (action == ZVP_RECBTN_FILTER_GRID) {
+        recbtn_toggle_grid(rt);
         return;
     }
     uint32_t sel = 0u;
@@ -1485,6 +1532,7 @@ static void recbtn_run(zvp_runtime_t *rt, bool hold)
     case ZVP_RECBTN_NEXT_FAVORITE:
     case ZVP_RECBTN_PREV_FAVORITE:
     case ZVP_RECBTN_FILTER_DRAWER:
+    case ZVP_RECBTN_FILTER_GRID:
     case ZVP_RECBTN_FILTER_TOGGLE:
         recbtn_run_filter_action(rt, action);
         break;

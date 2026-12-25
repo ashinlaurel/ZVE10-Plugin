@@ -1,4 +1,6 @@
 #include <math.h>
+#include "zvp_darkroom.h"
+#include "zvp_lut_grid.h"
 #include "zvp_core.h"
 #include "zvp_rec_button.h"
 #include "zvp_abi.h"
@@ -50,6 +52,7 @@
 #endif
 #if ZVP_FEAT_FILTER_LOG
 #include "zvp_filter_log.h"
+#include "zvp_pb_tag.h"
 #endif
 #if ZVP_FEAT_REC_LOCK
 #include "zvp_rec_lock.h"
@@ -10886,6 +10889,89 @@ static void test_pose_v2_gravity_rocker_and_fade(void)
 }
 #endif /* ZVP_FEAT_POSE_GUIDE */
 
+#if ZVP_FEAT_LUT
+static void test_lut_grid(void)
+{
+    static zvp_lut_ctx_t lut;
+    memset(&lut, 0, sizeof(lut));
+    lut.initialized = true;
+    lut.num_slots = 1u;
+    zvp_lut_grid_t g;
+    zvp_lut_grid_open(&g, &lut); /* no films at all: only "no filter" */
+    zvp_lut_grid_move(&g, 1, 0);
+    zvp_lut_grid_move(&g, 0, 1);
+    zvp_lut_grid_step_cat(&g, &lut, 1);
+    zvp_lut_grid_scroll(&g, 3);
+    assert(g.count == 1u && g.cursor == 0u && g.top_row == 0u);
+    assert(zvp_lut_grid_tile_slot(&g, 0u) == 0 && zvp_lut_grid_tile_slot(&g, 1u) == -1);
+
+    lut.num_slots = 22u; /* 1..18 Fuji, 19..21 Ricoh */
+    for (uint32_t s = 1u; s < 22u; ++s) {
+        snprintf(lut.look_ids[s], sizeof(lut.look_ids[s]), "%s-x%u", s < 19u ? "fuji" : "ricoh", (unsigned)s);
+    }
+    lut.active_sel = 15u;
+    zvp_lut_grid_open(&g, &lut);
+    assert(g.cat == ZVP_LUT_CAT_FUJI && g.count == 19u && g.slots[g.cursor] == 15u);
+    assert(g.top_row == 1u && zvp_lut_grid_tile_slot(&g, 0u) == 4);
+    zvp_lut_grid_move(&g, 0, 1); /* row 4 has three tiles: 16 17 18 */
+    assert(g.slots[g.cursor] == 18u && g.top_row == 2u);
+    zvp_lut_grid_move(&g, 0, 1);
+    assert(g.slots[g.cursor] == 18u);
+    zvp_lut_grid_move(&g, 1, 0); /* past the end: back to "no filter" */
+    assert(g.cursor == 0u && g.top_row == 0u);
+    zvp_lut_grid_move(&g, 0, -1);
+    assert(g.cursor == 0u);
+    zvp_lut_grid_move(&g, -1, 0);
+    assert(g.slots[g.cursor] == 18u && g.top_row == 2u);
+    zvp_lut_grid_scroll(&g, -3);
+    assert(g.top_row == 0u && g.cursor / ZVP_LUT_GRID_COLS == 2u);
+    zvp_lut_grid_scroll(&g, 99);
+    assert(g.top_row == 2u && g.cursor < g.count);
+    zvp_lut_grid_step_cat(&g, &lut, 1); /* only Fuji and Ricoh have films */
+    assert(g.cat == ZVP_LUT_CAT_RICOH && g.count == 4u && g.cursor == 0u);
+    zvp_lut_grid_step_cat(&g, &lut, 1);
+    assert(g.cat == ZVP_LUT_CAT_FUJI && g.slots[g.cursor] == 15u);
+    lut.favorite[20] = true;
+    lut.active_sel = 0u;
+    zvp_lut_grid_open(&g, &lut);
+    assert(g.cat == ZVP_LUT_CAT_FAV && g.count == 2u && g.slots[1] == 20u);
+    for (uint32_t i = 0u; i < 5000u; ++i) { /* cursor always on a visible tile */
+        const uint32_t k = (i * 2654435761u) >> 16;
+        if (k % 7u < 4u) zvp_lut_grid_move(&g, (int)(k % 3u) - 1, (int)(k / 3u % 3u) - 1);
+        else if (k % 7u < 6u) zvp_lut_grid_scroll(&g, (int)(k / 7u % 9u) - 4);
+        else zvp_lut_grid_step_cat(&g, &lut, (k & 8u) ? 1 : -1);
+        const uint32_t row = g.cursor / ZVP_LUT_GRID_COLS;
+        assert(g.cursor < g.count && row >= g.top_row && row < g.top_row + ZVP_LUT_GRID_ROWS);
+    }
+
+    /* sample pictures use the same maths as the darkroom cube */
+    static zvp_dr_base_t base;
+    static zvp_dr_cube_t cube;
+    static zvp_lut_slot_packet_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.ch_mask = ZVP_COLOR_CH_MATRIX;
+    pkt.flags = ZVP_COLOR_FLAG_MATRIX_MUL;
+    pkt.photo_matrix[0] = 1200;
+    pkt.photo_matrix[1] = -176;
+    pkt.photo_matrix[4] = pkt.photo_matrix[8] = 1024;
+    zvp_dr_base_build(&base);
+    zvp_dr_cube_build(&base, &pkt, 100, &cube);
+    uint8_t in[33 * 3], viacube[33 * 3], direct[33 * 3];
+    float lin[33][3], res[33][3];
+    for (uint32_t i = 0u; i < 33u; ++i) { /* on the cube's own points, so no interpolation */
+        in[i * 3u] = (uint8_t)((i % 5u) * 63u + (i % 5u == 4u ? 3u : 0u));
+        in[i * 3u + 1u] = in[i * 3u + 2u] = 0u;
+    }
+    zvp_dr_cube_apply(&cube, in, viacube, 33u);
+    zvp_dr_colors_undo(in, 33u, lin, res);
+    zvp_dr_colors_look(&pkt, in, 33u, (const float (*)[3])lin, (const float (*)[3])res, direct);
+    for (uint32_t i = 0u; i < sizeof(in); ++i) assert(abs((int)viacube[i] - (int)direct[i]) <= 3);
+    zvp_dr_colors_look(NULL, in, 33u, (const float (*)[3])lin, (const float (*)[3])res, direct);
+    assert(memcmp(in, direct, sizeof(in)) == 0);
+    printf("  [OK] test_lut_grid\n");
+}
+#endif
+
 #if ZVP_FEAT_FILTER_LOG
 static struct {
     char     cfg_bytes[64];
@@ -11061,9 +11147,168 @@ static void test_filter_log_pipeline(void)
     assert(zvp_filter_log_reset_factory(&ctx2) == 0);
     assert(ctx2.enabled);
     assert(!g_flog_mock.has_cfg);
-    zvp_filter_log_shutdown(&ctx2);
+
+    /* 6. "off" saved by version 1 is ignored once */
+    assert(!zvp_filter_log_toggle(&ctx2)); /* saves "off" */
+    assert(zvp_filter_log_init(&ctx, &ops) == 0 && !ctx.enabled);
+    {
+        /* same file as version 1 wrote it: magic, version, enabled, checksum */
+        uint32_t sum_xor = ((uint32_t)ZVP_FLOG_CFG_VERSION << 16u) ^ (1u << 16u);
+        uint16_t ver = 1u;
+        uint32_t sum;
+        memcpy(g_flog_mock.cfg_bytes + 4u, &ver, sizeof(ver));
+        memcpy(&sum, g_flog_mock.cfg_bytes + g_flog_mock.cfg_len - 4u, sizeof(sum));
+        sum ^= sum_xor;
+        memcpy(g_flog_mock.cfg_bytes + g_flog_mock.cfg_len - 4u, &sum, sizeof(sum));
+    }
+    assert(zvp_filter_log_init(&ctx, &ops) == 0 && ctx.enabled);
+    /* 7. a clip is written with the look from the start of the recording */
+    zvp_filter_log_snap_t at_start;
+    assert(zvp_filter_log_snapshot(&ctx, &at_start) && at_start.slot == 55u);
+    g_flog_mock.snap.slot = 0u;
+    g_flog_mock.csv_len = 0u;
+    assert(zvp_filter_log_add_clip(&ctx, "A:/PRIVATE/M4ROOT/CLIP/C0001.MP4", &at_start, 9000u));
+    assert(strstr(g_flog_mock.csv_buf, "C0001.MP4,A:/PRIVATE/M4ROOT/CLIP/C0001.MP4,55,HNCS_X2D") != NULL);
+    assert(ctx.recorded_count == 1u);
     zvp_filter_log_shutdown(&ctx);
     printf("  [OK] test_filter_log_pipeline\n");
+}
+
+/* ---- film name in playback ---- */
+static struct {
+    const char *path;
+    char buf[70000];
+    size_t len;
+    bool single;
+} g_tag_card;
+static bool g_tag_pb;
+
+static int mock_tag_read(const char *path, size_t off, void *buf, size_t len, size_t *out_len)
+{
+    *out_len = 0u;
+    if (!g_tag_card.path || strcmp(path, g_tag_card.path) != 0) return -ENOENT;
+    if (off >= g_tag_card.len) return 0;
+    size_t n = g_tag_card.len - off < len ? g_tag_card.len - off : len;
+    memcpy(buf, g_tag_card.buf + off, n);
+    *out_len = n;
+    return 0;
+}
+
+static bool mock_tag_single(void) { return g_tag_card.single; }
+static bool mock_tag_playback(void) { return g_tag_pb; }
+
+static void tag_card_add(const char *path, unsigned slot, const char *film)
+{
+    zvp_filter_log_snap_t snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.slot = slot;
+    snprintf(snap.short_name, sizeof(snap.short_name), "SHORT");
+    snprintf(snap.look_name, sizeof(snap.look_name), "%s", film);
+    char row[512];
+    size_t n = zvp_filter_log_format_csv_line(row, sizeof(row), "x", path, &snap, 1u);
+    assert(n > 0u && g_tag_card.len + n < sizeof(g_tag_card.buf));
+    memcpy(g_tag_card.buf + g_tag_card.len, row, n);
+    g_tag_card.len += n;
+}
+
+static void tag_card_new(const char *path)
+{
+    size_t n = 0u;
+    const char *h = zvp_filter_log_csv_header(&n);
+    memset(&g_tag_card, 0, sizeof(g_tag_card));
+    g_tag_card.path = path;
+    g_tag_card.single = true;
+    memcpy(g_tag_card.buf, h, n);
+    g_tag_card.len = n;
+}
+
+static const char *tag_view(zvp_pb_tag_ctx_t *c, const char *path, uint64_t *now)
+{
+    g_tag_pb = true;
+    if (path) zvp_pb_tag_note_open(path, 1, *now);
+    for (int i = 0; i < 40; ++i) (void)zvp_pb_tag_tick(c, true, *now += 10u);
+    assert(!zvp_pb_tag_busy(c));
+    const char *n = zvp_pb_tag_visible_name(c);
+    return n ? n : "";
+}
+
+static bool tag_leave(zvp_pb_tag_ctx_t *c, uint64_t *now)
+{
+    g_tag_pb = false;
+    return zvp_pb_tag_tick(c, true, *now += ZVP_PB_TAG_POLL_MS);
+}
+
+static void test_pb_tag(void)
+{
+    /* RAW and JPG, clip and thumbnail, either slash and drive: same key */
+    uint64_t k = zvp_pb_tag_key("A:\\DCIM\\100MSDCF\\ZV_03287.JPG");
+    assert(k != 0u && k == zvp_pb_tag_key("B:/DCIM/100MSDCF/zv_03287.ARW"));
+    assert(k != zvp_pb_tag_key("A:/DCIM/101MSDCF/ZV_03287.JPG"));
+    uint64_t v = zvp_pb_tag_key("A:/PRIVATE/M4ROOT/CLIP/C2712.MP4");
+    assert(v != 0u && v == zvp_pb_tag_key("A:\\PRIVATE\\M4ROOT\\THMBNL\\C2712T01.JPG"));
+    assert(zvp_pb_tag_key("A:/ZVP/filter_log.csv") == 0u && zvp_pb_tag_key("A:/ZVP/POSES/a.JPG") == 0u);
+    assert(zvp_pb_tag_key(NULL) == 0u && zvp_pb_tag_key("") == 0u && zvp_pb_tag_key("////////////") == 0u);
+
+    tag_card_new("A:/ZVP/FLOG.CSV");
+    tag_card_add("A:\\DCIM\\100MSDCF\\ZV_00001.JPG", 3u, "Classic_Chrome");
+    tag_card_add("A:\\DCIM\\100MSDCF\\ZV_00002.JPG", 0u, "Stock");
+    tag_card_add("A:/PRIVATE/M4ROOT/CLIP/C2712.MP4", 9u, "Hasselblad, \"X2D\"");
+    zvp_pb_tag_ops_t ops = {mock_tag_read, mock_tag_playback, mock_tag_single, NULL};
+    zvp_pb_tag_ctx_t c;
+    assert(zvp_pb_tag_init(&c, &ops) == 0);
+    uint64_t now = 100000u;
+    /* opened just before playback is reported */
+    zvp_pb_tag_note_open("A:\\DCIM\\100MSDCF\\ZV_00001.JPG", 1, now);
+    now += 400u;
+    assert(strcmp(tag_view(&c, NULL, &now), "Classic Chrome") == 0);
+    assert(tag_view(&c, "A:\\DCIM\\100MSDCF\\ZV_00002.JPG", &now)[0] == '\0');
+    assert(tag_view(&c, "A:\\DCIM\\100MSDCF\\ZV_00777.JPG", &now)[0] == '\0');
+    assert(strcmp(tag_view(&c, "A:\\PRIVATE\\M4ROOT\\THMBNL\\C2712T01.JPG", &now), "Hasselblad, \"X2D\"") == 0);
+    /* grid and menus hide it; writes never change what is shown */
+    g_tag_card.single = false;
+    assert(tag_view(&c, NULL, &now)[0] == '\0');
+    g_tag_card.single = true;
+    zvp_pb_tag_note_open("A:\\DCIM\\100MSDCF\\ZV_00001.JPG", 6, now);
+    assert(strcmp(tag_view(&c, NULL, &now), "Hasselblad, \"X2D\"") == 0);
+    /* leaving playback clears it; an old open does not come back later */
+    assert(tag_leave(&c, &now) && !c.in_playback);
+    assert(zvp_pb_tag_visible_name(&c) == NULL);
+    now += 60000u;
+    assert(tag_view(&c, NULL, &now)[0] == '\0');
+    /* same number used again: newest row wins, and only new rows are read */
+    tag_card_add("A:\\DCIM\\100MSDCF\\ZV_00001.JPG", 4u, "Velvia");
+    zvp_pb_tag_refresh(&c);
+    assert(strcmp(tag_view(&c, "A:\\DCIM\\100MSDCF\\ZV_00001.JPG", &now), "Velvia") == 0);
+    assert(c.row_count == 4u);
+    /* long record, crossing read slices */
+    for (unsigned i = 0u; i < 600u; ++i) {
+        char p[64];
+        snprintf(p, sizeof(p), "A:\\DCIM\\102MSDCF\\ZV_%05u.JPG", i);
+        tag_card_add(p, 1u + i % 2u, i % 2u ? "Provia" : "Astia");
+    }
+    assert(g_tag_card.len > 2u * ZVP_PB_TAG_SLICE);
+    (void)tag_leave(&c, &now);
+    assert(strcmp(tag_view(&c, "A:\\DCIM\\102MSDCF\\ZV_00599.JPG", &now), "Provia") == 0);
+    assert(c.row_count == 604u);
+    for (unsigned i = 0u; i < 600u; ++i) {
+        char p[64];
+        snprintf(p, sizeof(p), "A:\\DCIM\\102MSDCF\\ZV_%05u.JPG", i);
+        zvp_pb_tag_note_open(p, 1, now);
+        (void)zvp_pb_tag_tick(&c, true, now += 10u);
+        assert(strcmp(zvp_pb_tag_visible_name(&c), i % 2u ? "Provia" : "Astia") == 0);
+    }
+    /* another card: nothing from the old one is left */
+    (void)tag_leave(&c, &now);
+    tag_card_new("A:/ZVP/FLOG.CSV");
+    tag_card_add("A:\\DCIM\\100MSDCF\\ZV_00009.JPG", 2u, "Eterna");
+    assert(tag_view(&c, "A:\\DCIM\\102MSDCF\\ZV_00599.JPG", &now)[0] == '\0');
+    assert(strcmp(tag_view(&c, "A:\\DCIM\\100MSDCF\\ZV_00009.JPG", &now), "Eterna") == 0);
+    assert(c.row_count == 1u);
+    /* record switched off: no name, but playback is still known */
+    assert(zvp_pb_tag_tick(&c, false, now += 200u));
+    assert(c.in_playback && zvp_pb_tag_visible_name(&c) == NULL);
+    zvp_pb_tag_shutdown(&c);
+    printf("  [OK] test_pb_tag\n");
 }
 #endif /* ZVP_FEAT_FILTER_LOG */
 
@@ -12094,8 +12339,12 @@ int main(void)
     test_pose_sd_bundle_ram_cache_zero_io();
     test_pose_v2_gravity_rocker_and_fade();
 #endif
+#if ZVP_FEAT_LUT
+    test_lut_grid();
+#endif
 #if ZVP_FEAT_FILTER_LOG
     test_filter_log_pipeline();
+    test_pb_tag();
 #endif
 #if ZVP_FEAT_REC_LOCK
     test_rec_lock_state_machine_and_zoom_lever();

@@ -366,6 +366,29 @@ static bool write_sidecar_now(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
     return true;
 }
 
+static bool clip_wanted(const zvp_video_meta_ctx_t *ctx)
+{
+    return ctx->enabled || ctx->track_clips;
+}
+
+/* The clip's name is known: hand it to the filter record, write the JSON if on. */
+static bool finish_clip(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
+                        const char *src_tag, char *out_toast, size_t toast_cap)
+{
+    if (ctx->track_clips) {
+        snprintf(ctx->finished_clip, sizeof(ctx->finished_clip), "%s/%s.MP4",
+                 ctx->clip_dir[0] ? ctx->clip_dir : ZVM_DIR_A, ctx->clip_stem);
+        zvp_logf("[vmeta] clip=%s src=%s tries=%u", ctx->clip_stem, src_tag,
+                 (unsigned)ctx->wait_tries);
+    }
+    if (ctx->enabled) {
+        return write_sidecar_now(ctx, now_ms, src_tag, out_toast, toast_cap);
+    }
+    zvp_hal_m4root_baseline_mark(&ctx->baseline, ctx->clip_stem);
+    ctx->state = ZVM_IDLE;
+    return false;
+}
+
 bool zvp_video_meta_tick(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
                          char *out_toast, size_t toast_cap)
 {
@@ -382,7 +405,7 @@ bool zvp_video_meta_tick(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
     bool rec = st.valid && st.recording;
 
     /* 开机看门狗解除后首次空档扫描 M4ROOT/CLIP 建立基线，之后平时 0 I/O */
-    if (ctx->enabled && !ctx->baseline.initialized && !rec &&
+    if (clip_wanted(ctx) && !ctx->baseline.initialized && !rec &&
         ctx->state == ZVM_IDLE) {
         zvp_runtime_t *rt = zvp_runtime_get();
         if (rt && rt->guard_cleared) {
@@ -398,17 +421,18 @@ bool zvp_video_meta_tick(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
     /* 上升沿：开始录像，尝试捕获片段名并采集字段快照 */
     if (rec && !ctx->prev_recording) {
         /* 若上一片段尚在等待目录项就迅速开启下一次录像，先做一次补写 */
-        if (ctx->state == ZVM_WAIT_CLIP && ctx->enabled) {
+        if (ctx->state == ZVM_WAIT_CLIP && clip_wanted(ctx)) {
             if (ctx->clip_stem[0] != '\0' ||
                 zvp_video_meta_take_clip_stem(ctx->clip_stem, sizeof(ctx->clip_stem)) ||
                 zvp_hal_scan_m4root_clips(&ctx->baseline, ctx->clip_stem,
                                           sizeof(ctx->clip_stem),
                                           ctx->clip_dir, sizeof(ctx->clip_dir),
                                           NULL) == 0) {
-                (void)write_sidecar_now(ctx, now_ms, "pre_rec", out_toast, toast_cap);
+                (void)finish_clip(ctx, now_ms, "pre_rec", out_toast, toast_cap);
             }
         }
         ctx->state = ZVM_RECORDING;
+        ctx->clip_started = true;
         ctx->clip_stem[0] = '\0';
         ctx->clip_dir[0] = '\0';
         ctx->wait_tries = 0u;
@@ -422,7 +446,7 @@ bool zvp_video_meta_tick(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
     if (!rec && ctx->prev_recording) {
         ctx->prev_recording = false;
         collect_fields(ctx);
-        if (!ctx->enabled) {
+        if (!clip_wanted(ctx)) {
             ctx->state = ZVM_IDLE;
             return false;
         }
@@ -431,7 +455,7 @@ bool zvp_video_meta_tick(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
     }
 
     if (!rec && ctx->state == ZVM_WAIT_CLIP) {
-        if (!ctx->enabled) {
+        if (!clip_wanted(ctx)) {
             ctx->state = ZVM_IDLE;
             return false;
         }
@@ -447,11 +471,12 @@ bool zvp_video_meta_tick(zvp_video_meta_ctx_t *ctx, uint64_t now_ms,
             }
         }
         if (ctx->clip_stem[0] != '\0') {
-            return write_sidecar_now(ctx, now_ms, src_tag, out_toast, toast_cap);
+            return finish_clip(ctx, now_ms, src_tag, out_toast, toast_cap);
         }
         ctx->wait_tries++;
         if (ctx->wait_tries >= 15u) {
             ctx->failed_count++;
+            ctx->baseline.initialized = false; /* card formatted or swapped: list it again */
             zvp_logf("[vmeta] no new clip found after %u tries, skip write",
                      (unsigned)ctx->wait_tries);
             ctx->state = ZVM_IDLE;

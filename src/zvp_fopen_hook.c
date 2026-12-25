@@ -36,6 +36,8 @@ extern void zvp_video_meta_note_mp4_write(const char *path, int mode);
 #endif
 #if defined(ZVP_FEAT_FILTER_LOG) && ZVP_FEAT_FILTER_LOG
 extern void zvp_filter_log_note_photo_write(const char *path, int mode);
+extern void zvp_pb_tag_note_open(const char *path, int mode, uint64_t now_ms);
+extern uint64_t zvp_monotonic_ms(void);
 #endif
 
 /* 不包含 <stdio.h>，避免 glibc 的 __REDIRECT 将 fopen 改名为 fopen64 */
@@ -525,6 +527,7 @@ int Fsys_Open(const char *path, int *out_fh, int mode)
 #if defined(ZVP_FEAT_FILTER_LOG) && ZVP_FEAT_FILTER_LOG
         /* 零阻塞记录 DCIM 照片写盘路径，供滤镜记录映射日志与 CSV 输出 */
         zvp_filter_log_note_photo_write(path, mode);
+        zvp_pb_tag_note_open(path, mode, zvp_monotonic_ms());
 #endif
     }
     return rc;

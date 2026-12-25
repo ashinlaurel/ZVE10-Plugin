@@ -42,6 +42,7 @@
 #endif
 #if ZVP_FEAT_FILTER_LOG
 #include "zvp_filter_log.h"
+#include "zvp_pb_tag.h"
 #endif
 #if ZVP_ENABLE_RAW14_PATCH
 #include "zvp_raw14_patch.h"
@@ -137,6 +138,7 @@ int zvp_bridge_init_color_cal_ops(zvp_color_cal_platform_ops_t *out_ops);
 #endif
 #if ZVP_FEAT_FILTER_LOG
 int zvp_bridge_init_filter_log_ops(zvp_filter_log_ops_t *out_ops);
+int zvp_bridge_init_pb_tag_ops(zvp_pb_tag_ops_t *out_ops);
 #endif
 #if ZVP_FEAT_REC_LOCK
 int zvp_bridge_init_rec_lock_ops(zvp_rec_lock_ops_t *out_ops);
@@ -487,6 +489,8 @@ typedef struct zvp_runtime {
 #endif
 #if ZVP_FEAT_FILTER_LOG
     zvp_filter_log_ctx_t flog;
+    zvp_filter_log_snap_t clip_snap; /* look at the start of the running video */
+    zvp_pb_tag_ctx_t pb_tag;
 #endif
 #if ZVP_FEAT_POSE_GUIDE
     zvp_pose_ctx_t pose;
@@ -582,6 +586,9 @@ typedef struct zvp_runtime {
 
 #if ZVP_FEAT_LUT
 void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt);
+/* true: the drawer opens as the full-screen picker. Set it before opening. */
+void zvp_ui_lut_grid_request(bool on);
+bool zvp_ui_lut_grid_active(void);
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms);
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER

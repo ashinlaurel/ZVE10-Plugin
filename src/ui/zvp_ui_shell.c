@@ -534,6 +534,9 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
     asp_pb = rt->aspect.hw.camera_in_playback;
 #endif
     bool pb_open = show_pb_focus || asp_pb || rt->input.playback_active;
+#if ZVP_FEAT_FILTER_LOG
+    pb_open = pb_open || rt->pb_tag.in_playback;
+#endif
 
 #if ZVP_FEAT_SOUND
     bool show_mini = (!show_menu && !show_drawer && !pb_open && rt->mini_widget_enabled);
@@ -597,6 +600,11 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
 #if ZVP_FEAT_LUT
     bool show_lut_badge = (!show_menu && !show_drawer && !pb_open && !show_pal && !show_dial &&
                            rt->lut.active_sel > 0u && rt->lut.active_sel < rt->lut.num_slots);
+#if ZVP_FEAT_FILTER_LOG
+    show_lut_badge = show_lut_badge ||
+                     (!show_menu && !show_drawer && !show_dial &&
+                      zvp_pb_tag_visible_name(&rt->pb_tag) != NULL);
+#endif
 #else
     bool show_lut_badge = false;
 #endif

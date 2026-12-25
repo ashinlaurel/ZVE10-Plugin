@@ -436,6 +436,87 @@ int zvp_filter_log_reset_factory(zvp_filter_log_ctx_t *ctx)
     return 0;
 }
 
+static void write_row(zvp_filter_log_ctx_t *ctx, const char *path,
+                      const zvp_filter_log_snap_t *snap, uint64_t now_ms)
+{
+    size_t hdr_len = 0u;
+    const char *hdr = zvp_filter_log_csv_header(&hdr_len);
+    const char *fname = extract_filename(path);
+
+    char cap_line[224];
+    if (zvp_filter_log_format_cap_line(cap_line, sizeof(cap_line), fname, snap) > 0u &&
+        ctx->ops.log_line) {
+        ctx->ops.log_line(cap_line);
+    }
+
+    char row[512];
+    size_t rlen = zvp_filter_log_format_csv_line(row, sizeof(row),
+                                                 fname, path, snap, now_ms);
+    int rc = -ENOSYS;
+    char dir[32];
+    char csv[64];
+    pick_sd_target(path, dir, sizeof(dir), csv, sizeof(csv));
+    if (ctx->ops.append_sd_file_hdr && rlen > 0u) {
+        rc = ctx->ops.append_sd_file_hdr(dir, csv, hdr, hdr_len, row, rlen);
+        if (rc == ZVP_FSYS_ERR_INVALID_PATH) {
+            /* FAT32 拒绝 filter_log.csv (10.3)：同目录回退 8.3 短名 FLOG.CSV */
+            char csv83[64];
+            snprintf(csv83, sizeof(csv83), "%s/FLOG.CSV", dir);
+            rc = ctx->ops.append_sd_file_hdr(dir, csv83, hdr, hdr_len, row, rlen);
+            if (rc == 0) {
+                snprintf(csv, sizeof(csv), "%s", csv83);
+            }
+        }
+        if (rc != 0 && dir[0] != 'B') {
+            rc = ctx->ops.append_sd_file_hdr("B:/ZVP", "B:/ZVP/filter_log.csv",
+                                             hdr, hdr_len, row, rlen);
+            if (rc == 0) {
+                snprintf(csv, sizeof(csv), "B:/ZVP/filter_log.csv");
+            } else if (rc == ZVP_FSYS_ERR_INVALID_PATH) {
+                rc = ctx->ops.append_sd_file_hdr("B:/ZVP", "B:/ZVP/FLOG.CSV",
+                                                 hdr, hdr_len, row, rlen);
+                if (rc == 0) {
+                    snprintf(csv, sizeof(csv), "B:/ZVP/FLOG.CSV");
+                }
+            }
+        }
+    }
+
+    const char *lsrc = (snap->slot == 0u) ? "STOCK"
+                     : (snap->short_name[0] ? snap->short_name : snap->look_name);
+    snprintf(ctx->last_file, sizeof(ctx->last_file), "%.39s", fname);
+    snprintf(ctx->last_look, sizeof(ctx->last_look), "%.23s", lsrc);
+    ctx->last_slot = snap->slot;
+    if (rc == 0) {
+        ctx->recorded_count++;
+        snprintf(ctx->last_sd_path, sizeof(ctx->last_sd_path), "%s", csv);
+    } else {
+        ctx->failed_count++;
+        if (ctx->ops.log_line) {
+            char ebuf[128];
+            snprintf(ebuf, sizeof(ebuf), "[flog] csv append failed %s rc=%d", csv, rc);
+            ctx->ops.log_line(ebuf);
+        }
+    }
+}
+
+bool zvp_filter_log_snapshot(zvp_filter_log_ctx_t *ctx, zvp_filter_log_snap_t *out)
+{
+    if (!ctx || !ctx->initialized || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->strength_pct = 100u;
+    out->sharpness    = 127;
+    return ctx->ops.read_lut_snapshot && ctx->ops.read_lut_snapshot(out);
+}
+
+bool zvp_filter_log_add_clip(zvp_filter_log_ctx_t *ctx, const char *path,
+                             const zvp_filter_log_snap_t *snap, uint64_t now_ms)
+{
+    if (!ctx || !ctx->initialized || !ctx->enabled || !path || !path[0] || !snap) return false;
+    write_row(ctx, path, snap, now_ms);
+    return true;
+}
+
 bool zvp_filter_log_tick(zvp_filter_log_ctx_t *ctx, uint64_t now_ms)
 {
     if (!ctx || !ctx->initialized) return false;
@@ -456,78 +537,15 @@ bool zvp_filter_log_tick(zvp_filter_log_ctx_t *ctx, uint64_t now_ms)
     }
 
     zvp_filter_log_snap_t snap;
-    memset(&snap, 0, sizeof(snap));
-    snap.strength_pct = 100u;
-    snap.sharpness    = 127;
-    if (ctx->ops.read_lut_snapshot) {
-        (void)ctx->ops.read_lut_snapshot(&snap);
-    }
+    (void)zvp_filter_log_snapshot(ctx, &snap);
 
-    size_t hdr_len = 0u;
-    const char *hdr = zvp_filter_log_csv_header(&hdr_len);
     bool any_processed = false;
 
     do {
         if (dedup_check_and_mark(ctx, path, now_ms)) {
             continue;
         }
-        const char *fname = extract_filename(path);
-
-        char cap_line[224];
-        if (zvp_filter_log_format_cap_line(cap_line, sizeof(cap_line), fname, &snap) > 0u &&
-            ctx->ops.log_line) {
-            ctx->ops.log_line(cap_line);
-        }
-
-        char row[512];
-        size_t rlen = zvp_filter_log_format_csv_line(row, sizeof(row),
-                                                     fname, path, &snap, now_ms);
-        int rc = -ENOSYS;
-        char dir[32];
-        char csv[64];
-        pick_sd_target(path, dir, sizeof(dir), csv, sizeof(csv));
-        if (ctx->ops.append_sd_file_hdr && rlen > 0u) {
-            rc = ctx->ops.append_sd_file_hdr(dir, csv, hdr, hdr_len, row, rlen);
-            if (rc == ZVP_FSYS_ERR_INVALID_PATH) {
-                /* FAT32 拒绝 filter_log.csv (10.3)：同目录回退 8.3 短名 FLOG.CSV */
-                char csv83[64];
-                snprintf(csv83, sizeof(csv83), "%s/FLOG.CSV", dir);
-                rc = ctx->ops.append_sd_file_hdr(dir, csv83, hdr, hdr_len, row, rlen);
-                if (rc == 0) {
-                    snprintf(csv, sizeof(csv), "%s", csv83);
-                }
-            }
-            if (rc != 0 && dir[0] != 'B') {
-                rc = ctx->ops.append_sd_file_hdr("B:/ZVP", "B:/ZVP/filter_log.csv",
-                                                 hdr, hdr_len, row, rlen);
-                if (rc == 0) {
-                    snprintf(csv, sizeof(csv), "B:/ZVP/filter_log.csv");
-                } else if (rc == ZVP_FSYS_ERR_INVALID_PATH) {
-                    rc = ctx->ops.append_sd_file_hdr("B:/ZVP", "B:/ZVP/FLOG.CSV",
-                                                     hdr, hdr_len, row, rlen);
-                    if (rc == 0) {
-                        snprintf(csv, sizeof(csv), "B:/ZVP/FLOG.CSV");
-                    }
-                }
-            }
-        }
-
-        const char *lsrc = (snap.slot == 0u) ? "STOCK"
-                         : (snap.short_name[0] ? snap.short_name : snap.look_name);
-        snprintf(ctx->last_file, sizeof(ctx->last_file), "%.39s", fname);
-        snprintf(ctx->last_look, sizeof(ctx->last_look), "%.23s", lsrc);
-        ctx->last_slot = snap.slot;
-        if (rc == 0) {
-            ctx->recorded_count++;
-            snprintf(ctx->last_sd_path, sizeof(ctx->last_sd_path), "%s", csv);
-        } else {
-            ctx->failed_count++;
-            if (ctx->ops.log_line) {
-                char ebuf[128];
-                snprintf(ebuf, sizeof(ebuf), "[flog] csv append failed %s rc=%d", csv, rc);
-                ctx->ops.log_line(ebuf);
-            }
-        }
+        write_row(ctx, path, &snap, now_ms);
         any_processed = true;
     } while (zvp_filter_log_pop_noted_path(path, sizeof(path)));
 

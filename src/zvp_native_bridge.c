@@ -2278,6 +2278,13 @@ static bool flog_plat_read_lut_snapshot(zvp_filter_log_snap_t *out)
     zvp_runtime_t *rt = zvp_runtime_get();
     if (!rt) return false;
     uint32_t sel = rt->lut.active_sel;
+#if ZVP_FEAT_FILM_BRACKET
+    if (rt->fbrk.temp_slot_active) {
+        const uint8_t i = rt->fbrk.cur_slot_idx;
+        sel = (uint32_t)(i == 0u ? rt->fbrk.cfg.slot_a : (i == 1u ? rt->fbrk.cfg.slot_b
+                                                                  : rt->fbrk.cfg.slot_c));
+    }
+#endif
     if (sel >= rt->lut.num_slots || sel >= ZVP_LUT_NUM_SLOTS) {
         sel = 0u;
     }
@@ -2291,8 +2298,11 @@ static bool flog_plat_read_lut_snapshot(zvp_filter_log_snap_t *out)
                       ? rt->lut.look_short_names[sel]
                       : zvp_lut_short_display_name(rt->lut.look_ids[sel], rt->lut.look_names[sel]);
     snprintf(out->short_name, sizeof(out->short_name), "%.15s", sname ? sname : "LOOK");
-    snprintf(out->look_name, sizeof(out->look_name), "%.63s",
-             rt->lut.look_names[sel][0] ? rt->lut.look_names[sel] : out->short_name);
+    zvp_lut_full_display_name(rt->lut.look_ids[sel], rt->lut.look_names[sel],
+                              out->look_name, sizeof(out->look_name));
+    if (!out->look_name[0]) {
+        snprintf(out->look_name, sizeof(out->look_name), "%s", out->short_name);
+    }
     uint8_t s10 = rt->lut.adjust[sel].strength10;
     if (s10 < ZVP_LUT_STRENGTH_MIN || s10 > ZVP_LUT_STRENGTH_MAX) {
         s10 = ZVP_LUT_STRENGTH_DEFAULT;
@@ -2322,6 +2332,34 @@ int zvp_bridge_init_filter_log_ops(zvp_filter_log_ops_t *out_ops)
     out_ops->append_sd_file_hdr = zvp_hal_append_sd_file_hdr;
     out_ops->read_lut_snapshot  = flog_plat_read_lut_snapshot;
     out_ops->log_line           = flog_plat_log;
+#endif
+    return 0;
+}
+
+#if !defined(ZVP_HOST_TEST)
+static bool pb_tag_plat_playback_open(void)
+{
+    typedef bool (*fn_t)(void);
+    static fn_t s_fn;
+    static bool s_looked;
+    if (!s_fn && !s_looked) {
+        s_looked = true;
+        s_fn = (fn_t)zvp_hal_find_sym("_ZN18WrapperSettingUtil14isPlaybackOpenEv",
+                                      "/usr/lib/viewUnified2.so");
+    }
+    return s_fn && s_fn();
+}
+#endif
+
+int zvp_bridge_init_pb_tag_ops(zvp_pb_tag_ops_t *out_ops)
+{
+    if (!out_ops) return -1;
+    memset(out_ops, 0, sizeof(*out_ops));
+#if !defined(ZVP_HOST_TEST)
+    out_ops->read_range  = zvp_hal_read_sd_range;
+    out_ops->playback_open = pb_tag_plat_playback_open;
+    out_ops->single_view = zvp_menu_touch_is_single_pb_preview;
+    out_ops->log_line    = flog_plat_log;
 #endif
     return 0;
 }

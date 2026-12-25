@@ -2824,6 +2824,11 @@ static void runtime_on_animate_at(uint64_t now)
 #endif
                                     g_rt.lut.active_sel > 0u &&
                                     g_rt.lut.active_sel < g_rt.lut.num_slots;
+#if ZVP_FEAT_FILTER_LOG
+    lut_badge_overlay_active = (lut_badge_overlay_active && !g_rt.pb_tag.in_playback) ||
+                               (!g_rt.input.menu_visible && !g_rt.input.lut_drawer_open &&
+                                zvp_pb_tag_visible_name(&g_rt.pb_tag) != NULL);
+#endif
 #else
     bool lut_badge_overlay_active = false;
 #endif

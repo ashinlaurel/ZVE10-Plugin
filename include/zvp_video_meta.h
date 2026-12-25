@@ -52,6 +52,11 @@ typedef struct zvp_video_meta_ctx {
 
     zvp_clip_baseline_t baseline;
 
+    /* For the filter record: works with the JSON file switched off. */
+    bool    track_clips;       /* set by the owner */
+    bool    clip_started;      /* a recording began; the owner clears it */
+    char    finished_clip[144];/* path of the finished clip; the owner clears it */
+
     /* 录像开始/结束瞬间采集的字段快照（停录后写成 JSON） */
     char    clip_stem[64];     /* 片段名主干，如 C0037 或 C9801Z01 */
     char    clip_dir[64];      /* 片段所在目录，如 A:/PRIVATE/M4ROOT/CLIP */

@@ -1537,7 +1537,7 @@ static void imaging_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
         } else {
             snprintf(fg_sum, sizeof(fg_sum), "%s",
                      ZVP_TR("拍照写 [cap] 与 /ZVP/filter_log.csv",
-                            "Logs DSC + LUT to /ZVP/filter_log.csv",
+                            "Film name in playback + card log",
                             "Ghi DSC + LUT vào filter_log.csv",
                             "撮影時に [cap] と filter_log.csv へ記録",
                             "บันทึก DSC + LUT ลง /ZVP/filter_log.csv", "Catat DSC + LUT ke /ZVP/filter_log.csv"));

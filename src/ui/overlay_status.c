@@ -336,6 +336,18 @@ void zvp_ui_overlay_lut_badge_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
     if (!s_ov.lut_win || !rt) {
         return;
     }
+#if ZVP_FEAT_FILTER_LOG
+    /* In playback: the film of the photo or video on screen, not the one in use now. */
+    if (rt->pb_tag.in_playback) {
+        const char *film = zvp_pb_tag_visible_name(&rt->pb_tag);
+        ov_set_vis(&s_ov.lut_it, film != NULL);
+        if (film) {
+            ov_set_text(&s_ov.lut_it, film);
+            ov_set_color(&s_ov.lut_it, ZVP_COLOR_WHITE);
+        }
+        return;
+    }
+#endif
     uint32_t sel = rt->lut.active_sel;
     bool valid = (sel > 0u && sel < rt->lut.num_slots);
     ov_set_vis(&s_ov.lut_it, valid);
