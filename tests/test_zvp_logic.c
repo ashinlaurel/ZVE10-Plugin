@@ -8750,9 +8750,16 @@ static void test_pb_focus_reopen_skip_and_remove_quiet(void)
     bool canceled = false;
     bool cleared = false;
 
-    /* (a) 命中待读队列：立即取消待读并开启 300ms 静默窗 */
-    zvp_pbf_queue_note_open(&q, jpg_a, 0x10);
-    assert(zvp_pbf_queue_note_remove(&q, jpg_a_slash, 1000u, &canceled, &cleared));
+    /* (a) 写模式打开 (mode & 2 != 0) 必须被忽略，防止写盘/改写触发读卡 (#154) */
+    zvp_pbf_queue_note_open(&q, jpg_a, 0x02);
+    zvp_pbf_queue_note_open(&q, jpg_a, 0x06);
+    assert(!zvp_pbf_queue_take(&q, 900u, out_path, sizeof(out_path), &out_mode,
+                               &want_clear, clear_path, sizeof(clear_path),
+                               &quiet_suppressed));
+
+    /* (b) 命中待读队列：立即取消待读并开启静默窗（即使删的是另一路径） */
+    zvp_pbf_queue_note_open(&q, jpg_a, 0x11);
+    assert(zvp_pbf_queue_note_remove(&q, jpg_b, 1000u, &canceled, &cleared));
     assert(canceled && !cleared);
     assert(q.remove_quiet_until_ms == 1000u + ZVP_PB_FOCUS_REMOVE_QUIET_MS);
     assert(!zvp_pbf_queue_take(&q, 1050u, out_path, sizeof(out_path), &out_mode,
@@ -8760,42 +8767,42 @@ static void test_pb_focus_reopen_skip_and_remove_quiet(void)
                                &quiet_suppressed));
     assert(!quiet_suppressed);
 
-    /* (b) 先出队激活 jpg_a，再删 jpg_a，同时紧接着预打开 jpg_b：
+    /* (c) 先出队激活 jpg_a，再删 jpg_a，同时紧接着预打开 jpg_b：
      * 必须优先立即放行清框（不受静默窗阻断），并把 jpg_b 暂缓到静默窗结束后再读。 */
-    zvp_pbf_queue_note_open(&q, jpg_a, 0x02);
-    assert(zvp_pbf_queue_take(&q, 1400u, out_path, sizeof(out_path), &out_mode,
+    zvp_pbf_queue_note_open(&q, jpg_a, 0x01);
+    assert(zvp_pbf_queue_take(&q, 2300u, out_path, sizeof(out_path), &out_mode,
                               &want_clear, clear_path, sizeof(clear_path),
                               &quiet_suppressed));
-    assert(!want_clear && out_mode == 0x02);
+    assert(!want_clear && out_mode == 0x01);
 
-    assert(zvp_pbf_queue_note_remove(&q, jpg_a, 2000u, &canceled, &cleared));
+    assert(zvp_pbf_queue_note_remove(&q, jpg_a_slash, 3000u, &canceled, &cleared));
     assert(!canceled && cleared);
-    zvp_pbf_queue_note_open(&q, jpg_b, 0x04);
+    zvp_pbf_queue_note_open(&q, jpg_b, 0x05);
 
-    assert(zvp_pbf_queue_take(&q, 2010u, out_path, sizeof(out_path), &out_mode,
+    assert(zvp_pbf_queue_take(&q, 3010u, out_path, sizeof(out_path), &out_mode,
                               &want_clear, clear_path, sizeof(clear_path),
                               &quiet_suppressed));
     assert(want_clear);
-    assert(strcmp(clear_path, jpg_a) == 0);
+    assert(strcmp(clear_path, jpg_a_slash) == 0);
 
-    /* 2050ms 处于 [2000, 2300) 静默窗内：阻止对 jpg_b 读卡 */
-    assert(!zvp_pbf_queue_take(&q, 2050u, out_path, sizeof(out_path), &out_mode,
+    /* 3500ms 处于 [3000, 4200) 静默窗内：阻止对 jpg_b 读卡 */
+    assert(!zvp_pbf_queue_take(&q, 3500u, out_path, sizeof(out_path), &out_mode,
                                &want_clear, clear_path, sizeof(clear_path),
                                &quiet_suppressed));
     assert(quiet_suppressed);
 
-    /* 2300ms 静默窗期满：正常出队 jpg_b 并透传 open mode */
-    assert(zvp_pbf_queue_take(&q, 2300u, out_path, sizeof(out_path), &out_mode,
+    /* 4200ms 静默窗期满：正常出队 jpg_b 并透传 open mode */
+    assert(zvp_pbf_queue_take(&q, 4200u, out_path, sizeof(out_path), &out_mode,
                               &want_clear, clear_path, sizeof(clear_path),
                               &quiet_suppressed));
-    assert(!want_clear && !quiet_suppressed && out_mode == 0x04);
+    assert(!want_clear && !quiet_suppressed && out_mode == 0x05);
     assert(strcmp(out_path, jpg_b) == 0);
 
-    /* (c) 连续删除时再次命中待读，顺延静默窗 */
-    zvp_pbf_queue_note_open(&q, jpg_b, 0x08);
-    assert(zvp_pbf_queue_note_remove(&q, jpg_b, 2400u, &canceled, &cleared));
+    /* (d) 连续删除时再次命中待读，顺延静默窗 */
+    zvp_pbf_queue_note_open(&q, jpg_b, 0x09);
+    assert(zvp_pbf_queue_note_remove(&q, jpg_b, 4400u, &canceled, &cleared));
     assert(canceled && cleared);
-    assert(q.remove_quiet_until_ms == 2400u + ZVP_PB_FOCUS_REMOVE_QUIET_MS);
+    assert(q.remove_quiet_until_ms == 4400u + ZVP_PB_FOCUS_REMOVE_QUIET_MS);
 }
 #endif /* ZVP_FEAT_PB_FOCUS */
 

@@ -533,8 +533,9 @@ int Fsys_Open(const char *path, int *out_fh, int mode)
     return rc;
 }
 
-/* 拦截索尼删除文件：在加锁前通知回放对焦模块取消待读/清框并设置 300ms 静默窗，
- * 再与 zvp_hal_read_sd_head() 串行持有 Fsys I/O 互斥锁，防止句柄抢占破坏数据库。 */
+/* 拦截索尼删除文件：仅在进入前零阻塞通知回放对焦模块取消待读/清框并开启静默窗。
+ * libInfraFsys.so 内部已自带设备互斥锁 (fsys_GetDeviceMutexId / fsysDep_UnlockDevice)，
+ * 外层不得再加非递归 s_fsys_io_lock，以免与插件读卡路径形成跨线程阻塞/锁反转 (#154)。 */
 int Fsys_Remove(const char *path)
 {
     static zvp_fn_fsys_remove_t real_fn = NULL;
@@ -554,8 +555,5 @@ int Fsys_Remove(const char *path)
 #if ZVP_FEAT_PB_FOCUS
     zvp_pb_focus_note_remove(path);
 #endif
-    zvp_hal_fsys_io_lock();
-    int rc = fn(path);
-    zvp_hal_fsys_io_unlock();
-    return rc;
+    return fn(path);
 }
