@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "zvp_runtime.h"
 #include "zvp_share_web.h"
+#include "zvp_share_ra.h"
 #if ZVP_FEAT_LUT
 #include "zvp_look_remote.h"
 #include "zvp_share_cube.h"
@@ -27,6 +28,7 @@ __asm__(".symver dlsym, dlsym@GLIBC_2.4");
 #define ZVP_HTTP_CHUNK_SZ      (256u * 1024u)
 #define ZVP_HTTP_CHUNK_FB_SZ   (128u * 1024u)
 #define ZVP_HTTP_LARGE_CHK_SZ  (512u * 1024u)
+#define ZVP_HTTP_RA_MIN_SZ     (512u * 1024u)
 #define ZVP_HTTP_HDR_READ      (64u * 1024u)
 #define ZVP_HTTP_STACK_SZ      (192u * 1024u)
 #define ZVP_HTTP_SNDBUF_SZ     (1024 * 1024)
@@ -50,6 +52,7 @@ static pthread_mutex_t s_media_lock      = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t        s_last_http_scan_ms = 0u;
 static fn_setsockopt_t s_fn_sso = NULL;
 static fn_fcntl_t s_fn_fc = NULL;
+static zvp_share_ra_pt_ops_t s_ra_pt;
 
 static int s_listen_fd = -1;
 static volatile bool s_http_stop = false;
@@ -704,13 +707,24 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
     if (!head_only) {
         bool use_cork = (content_len >= (256u * 1024u) && s_fn_sso != NULL);
         uint8_t *big_buf = NULL;
+        uint8_t *big_buf2 = NULL;
         uint8_t *tx_buf = io_buf;
         size_t tx_cap = io_cap;
-        if (ok && content_len >= (1024u * 1024u) && io_cap < ZVP_HTTP_LARGE_CHK_SZ) {
+        if (ok && content_len >= ZVP_HTTP_RA_MIN_SZ && io_cap < ZVP_HTTP_LARGE_CHK_SZ) {
             big_buf = (uint8_t *)malloc(ZVP_HTTP_LARGE_CHK_SZ);
             if (big_buf) {
                 tx_buf = big_buf;
                 tx_cap = ZVP_HTTP_LARGE_CHK_SZ;
+            }
+        }
+        zvp_share_ra_t ra;
+        bool use_ra = false;
+        if (ok && content_len >= ZVP_HTTP_RA_MIN_SZ && s_ra_pt.create && s_ra_pt.join) {
+            big_buf2 = (uint8_t *)malloc(tx_cap);
+            if (big_buf2 &&
+                zvp_share_ra_start(&ra, &s_ra_pt, ctx->ops.read_ro, zvp_monotonic_ms,
+                                   fh, tx_buf, big_buf2, tx_cap, content_len) == 0) {
+                use_ra = true;
             }
         }
         if (ok && use_cork) {
@@ -721,7 +735,23 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
         uint64_t t0 = zvp_monotonic_ms();
         uint64_t read_ms = 0u, send_ms = 0u;
         uint64_t sent_bytes = 0u;
-        if (ok) {
+        if (ok && use_ra) {
+            while (!s_http_stop) {
+                const uint8_t *ptr = NULL;
+                size_t len = 0u;
+                int ar = zvp_share_ra_acquire(&ra, &ptr, &len);
+                if (ar < 0) { ok = false; break; }
+                if (ar == 0) break;
+                uint64_t ts0 = zvp_monotonic_ms();
+                int sr = send_all(fd, ptr, len);
+                send_ms += (zvp_monotonic_ms() - ts0);
+                zvp_share_ra_release(&ra);
+                if (sr != 0) { ok = false; break; }
+                sent_bytes += (uint64_t)len;
+            }
+            read_ms = zvp_share_ra_read_ms(&ra);
+            zvp_share_ra_close(&ra);
+        } else if (ok) {
             uint64_t rem = content_len;
             while (rem > 0u && !s_http_stop) {
                 uint32_t want = (rem > tx_cap) ? (uint32_t)tx_cap : (uint32_t)rem;
@@ -741,6 +771,10 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
             (void)s_fn_sso(fd, IPPROTO_TCP, TCP_CORK, &zero, (socklen_t)sizeof(zero));
             (void)s_fn_sso(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
         }
+        if (use_ra && ra.running) {
+            zvp_share_ra_close(&ra);
+        }
+        free(big_buf2);
         free(big_buf);
         (void)ctx->ops.close_ro(fh);
         if (sent_bytes > 0u) {
@@ -750,11 +784,11 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
                 if (dt == 0u) dt = 1u;
                 uint32_t kbps = (uint32_t)((sent_bytes * 1000u) / (dt * 1024u));
                 ctx->http_last_kbps = kbps;
-                zvp_logf("[share] http sent %s %lluB in %llums (%uKB/s) [read=%llums send=%llums chk=%uKB cork=%d]",
+                zvp_logf("[share] http sent %s %lluB in %llums (%uKB/s) [read=%llums send=%llums chk=%uKB cork=%d ra=%d]",
                          fname, (unsigned long long)sent_bytes,
                          (unsigned long long)dt, (unsigned)kbps,
                          (unsigned long long)read_ms, (unsigned long long)send_ms,
-                         (unsigned)(tx_cap / 1024u), use_cork ? 1 : 0);
+                         (unsigned)(tx_cap / 1024u), use_cork ? 1 : 0, use_ra ? 1 : 0);
             }
         }
     }
@@ -1558,6 +1592,12 @@ int zvp_share_http_start(zvp_share_ctx_t *ctx, uint16_t port)
     fn_pt_attr_init_t fn_ai = (fn_pt_attr_init_t)dlsym(RTLD_DEFAULT, "pthread_attr_init");
     fn_pt_attr_setstack_t fn_as = (fn_pt_attr_setstack_t)dlsym(RTLD_DEFAULT, "pthread_attr_setstacksize");
     fn_pt_attr_destroy_t fn_ad = (fn_pt_attr_destroy_t)dlsym(RTLD_DEFAULT, "pthread_attr_destroy");
+    fn_pt_join_t fn_jn = (fn_pt_join_t)dlsym(RTLD_DEFAULT, "pthread_join");
+    s_ra_pt.create       = fn_cr;
+    s_ra_pt.join         = fn_jn;
+    s_ra_pt.attr_init    = fn_ai;
+    s_ra_pt.attr_setstack = fn_as;
+    s_ra_pt.attr_destroy = fn_ad;
     pthread_attr_t attr;
     bool use_attr = (fn_ai && fn_as && fn_ai(&attr) == 0);
     if (use_attr) (void)fn_as(&attr, ZVP_HTTP_STACK_SZ);
@@ -1578,7 +1618,7 @@ int zvp_share_http_start(zvp_share_ctx_t *ctx, uint16_t port)
     }
     s_worker_started = started;
     pthread_mutex_unlock(&s_http_ctl_lock);
-    zvp_logf("[share] HTTP server listening on port %u (%d workers, poll+keepalive+256KB+cork+1MBsnd)",
+    zvp_logf("[share] HTTP server listening on port %u (%d workers, poll+keepalive+256KB+ra512KB+cork+1MBsnd)",
              (unsigned)eport, started);
     return 0;
 }
