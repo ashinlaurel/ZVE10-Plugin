@@ -1524,6 +1524,13 @@ static void recbtn_run(zvp_runtime_t *rt, bool hold)
 #else
     recording = zvp_hal_is_movie_recording();
 #endif
+#if ZVP_FEAT_LUT
+    /* While filters are on screen, holding REC saves the shown one as a favourite. */
+    if (hold && rt->rec_button.enabled && !recording && rt->input.lut_drawer_open) {
+        zvp_ui_lut_toggle_shown_favorite(rt);
+        return;
+    }
+#endif
     zvp_recbtn_action_t action = zvp_recbtn_resolve(&rt->rec_button, hold, movie_mode, recording);
     zvp_logf("[recbtn] %s movie=%d recording=%d -> action=%d", hold ? "hold" : "press",
              movie_mode ? 1 : 0, recording ? 1 : 0, (int)action);

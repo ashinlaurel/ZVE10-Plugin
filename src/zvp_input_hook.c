@@ -1535,11 +1535,16 @@ uint32_t zvp_input_process_dial(zvp_input_state_t *st,
 #endif
         return ZVP_ACT_NONE;
     }
+    uint32_t mark = 0u;
+    if (st->lut_drawer_open && !st->menu_visible &&
+        (keycode == ZVP_KEY_DIAL_TOP || keycode == ZVP_KEY_DIAL_TOP_R180)) {
+        mark = ZVP_ACT_DIAL_TOP_MARK;
+    }
     if (delta > 0) {
-        return ZVP_ACT_DIAL_NEXT | ZVP_ACT_CONSUME_SYS;
+        return ZVP_ACT_DIAL_NEXT | ZVP_ACT_CONSUME_SYS | mark;
     }
     if (delta < 0) {
-        return ZVP_ACT_DIAL_PREV | ZVP_ACT_CONSUME_SYS;
+        return ZVP_ACT_DIAL_PREV | ZVP_ACT_CONSUME_SYS | mark;
     }
     return ZVP_ACT_CONSUME_SYS;
 }
@@ -1823,8 +1828,7 @@ uint32_t zvp_input_process_touch(zvp_input_state_t *st,
         if (is_down) {
             if (!st->touch_pressed) {
                 bool in_ruler = st->lut_ruler_active &&
-                                x >= 108 && x <= (ZVP_SCREEN_WIDTH - 1) &&
-                                y >= 338 && y <= 378;
+                                y >= ZVP_LUT_PANEL_TOP;
                 st->drawer_swipe_watch_active = !in_ruler;
                 st->edge_start_x = x;
                 st->edge_start_y = y;

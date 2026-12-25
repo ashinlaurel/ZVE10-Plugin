@@ -347,6 +347,7 @@ void zvp_ui_lut_grid_on_open(zvp_ui_t *ui, zvp_runtime_t *rt);
 void zvp_ui_lut_grid_refresh(zvp_ui_t *ui, zvp_runtime_t *rt);
 bool zvp_ui_lut_grid_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act);
 void zvp_ui_lut_grid_tick(zvp_runtime_t *rt);
+void zvp_ui_lut_grid_toggle_favorite(zvp_ui_t *ui, zvp_runtime_t *rt);
 void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel,
                                      bool flush_now, const char *src);
 #endif

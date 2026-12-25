@@ -589,6 +589,8 @@ void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt);
 /* true: the drawer opens as the full-screen picker. Set it before opening. */
 void zvp_ui_lut_grid_request(bool on);
 bool zvp_ui_lut_grid_active(void);
+/* Saves or removes the film shown in the drawer or marked in the picker. */
+void zvp_ui_lut_toggle_shown_favorite(zvp_runtime_t *rt);
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms);
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER

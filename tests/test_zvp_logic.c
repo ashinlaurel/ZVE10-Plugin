@@ -10905,6 +10905,19 @@ static void test_lut_grid(void)
     assert(g.count == 1u && g.cursor == 0u && g.top_row == 0u);
     assert(zvp_lut_grid_tile_slot(&g, 0u) == 0 && zvp_lut_grid_tile_slot(&g, 1u) == -1);
 
+    /* the two dials differ only while the drawer is open */
+    zvp_input_state_t st;
+    zvp_input_init(&st, ZVP_KEY_C1_DEFAULT);
+    assert(zvp_input_process_dial(&st, ZVP_KEY_DIAL_TOP, 1) == ZVP_ACT_NONE);
+    zvp_input_set_lut_drawer_open(&st, true);
+    assert(ZVP_ACT_IS_TOP_DIAL(zvp_input_process_dial(&st, ZVP_KEY_DIAL_TOP, 1)));
+    assert(ZVP_ACT_IS_TOP_DIAL(zvp_input_process_dial(&st, ZVP_KEY_DIAL_TOP_R180, -1)));
+    assert(zvp_input_process_dial(&st, ZVP_KEY_DIAL_WHEEL, 1) == (ZVP_ACT_DIAL_NEXT | ZVP_ACT_CONSUME_SYS));
+    assert(zvp_input_process_dial(&st, ZVP_KEY_DIAL_WHEEL_R180, -1) == (ZVP_ACT_DIAL_PREV | ZVP_ACT_CONSUME_SYS));
+    assert(!ZVP_ACT_IS_TOP_DIAL((uint32_t)ZVP_ACT_NAV_UP | (uint32_t)ZVP_ACT_NAV_DOWN));
+    st.menu_visible = true; /* the main menu still treats both the same */
+    assert(!ZVP_ACT_IS_TOP_DIAL(zvp_input_process_dial(&st, ZVP_KEY_DIAL_TOP, 1)));
+
     lut.num_slots = 22u; /* 1..18 Fuji, 19..21 Ricoh */
     for (uint32_t s = 1u; s < 22u; ++s) {
         snprintf(lut.look_ids[s], sizeof(lut.look_ids[s]), "%s-x%u", s < 19u ? "fuji" : "ricoh", (unsigned)s);

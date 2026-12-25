@@ -218,6 +218,7 @@ void zvp_boot_guard_mark_healthy(const zvp_boot_guard_ops_t *ops,
  * ========================================================================== */
 
 #define ZVP_C1_LONG_PRESS_MS 500u
+#define ZVP_LUT_PANEL_TOP 338 /* the filter drawer's settings panel, down to the screen edge */
 #define ZVP_DIAL_CENTER_HOLD_MS 500u
 typedef enum {
     ZVP_CENTER_PASS, ZVP_CENTER_CONSUME, ZVP_CENTER_REPLAY, ZVP_CENTER_OPEN
@@ -272,6 +273,11 @@ typedef enum {
 } zvp_input_action_t;
 /* 第 31 位独立宏定义，避免 C11 enum 有符号 int 溢出告警：右缘内滑开关姿势引导 */
 #define ZVP_ACT_TOGGLE_POSE_GUIDE (1u << 31)
+/* All bits are taken. In the filter drawer the two dials do different things, so
+ * the top dial adds this pair, which no key press can produce. */
+#define ZVP_ACT_DIAL_TOP_MARK ((uint32_t)ZVP_ACT_NAV_UP | (uint32_t)ZVP_ACT_NAV_DOWN)
+#define ZVP_ACT_IS_TOP_DIAL(act) (((act) & ((uint32_t)ZVP_ACT_DIAL_NEXT | (uint32_t)ZVP_ACT_DIAL_PREV)) != 0u && \
+                                  ((act) & ZVP_ACT_DIAL_TOP_MARK) == ZVP_ACT_DIAL_TOP_MARK)
 
 /* 变焦拨杆 (W / T) 可配置功能映射列表（已移除 ISO / 驱动模式 / 曝光补偿 / DISP）
  *

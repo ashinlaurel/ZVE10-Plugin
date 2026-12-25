@@ -61,6 +61,7 @@ typedef struct grid_ui {
     lv_obj_t *imgs[ZVP_LUT_GRID_TILES];
     lv_obj_t *names[ZVP_LUT_GRID_TILES];
     lv_obj_t *marks[ZVP_LUT_GRID_TILES];
+    lv_obj_t *stars[ZVP_LUT_GRID_TILES];
     lv_obj_t *lbl_full;
     lv_obj_t *lbl_pos;
     zvp_lut_grid_t g;
@@ -289,6 +290,13 @@ bool zvp_ui_lut_grid_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act)
 {
     if (!ui || !rt || !s_grid.opened) return false;
     zvp_lut_grid_t *g = &s_grid.g;
+    if (act & (ZVP_ACT_DIAL_NEXT | ZVP_ACT_DIAL_PREV)) { /* top dial: group, wheel: film */
+        const int dir = (act & ZVP_ACT_DIAL_NEXT) ? 1 : -1;
+        if (ZVP_ACT_IS_TOP_DIAL(act)) zvp_lut_grid_step_cat(g, &rt->lut, dir);
+        else zvp_lut_grid_move(g, dir, 0);
+        zvp_ui_lut_grid_refresh(ui, rt);
+        return true;
+    }
     if (act & ZVP_ACT_NAV_ENTER) {
         grid_pick(rt, "grid_ok");
         return true;
@@ -297,10 +305,24 @@ bool zvp_ui_lut_grid_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act)
     else if (act & ZVP_ACT_NAV_RIGHT) zvp_lut_grid_move(g, 1, 0);
     else if (act & ZVP_ACT_NAV_UP) zvp_lut_grid_move(g, 0, -1);
     else if (act & ZVP_ACT_NAV_DOWN) zvp_lut_grid_move(g, 0, 1);
-    else if (act & ZVP_ACT_DIAL_NEXT) zvp_lut_grid_step_cat(g, &rt->lut, 1);
-    else if (act & ZVP_ACT_DIAL_PREV) zvp_lut_grid_step_cat(g, &rt->lut, -1);
     zvp_ui_lut_grid_refresh(ui, rt);
     return true;
+}
+
+void zvp_ui_lut_grid_toggle_favorite(zvp_ui_t *ui, zvp_runtime_t *rt)
+{
+    if (!ui || !rt || !s_grid.opened) return;
+    zvp_lut_grid_t *g = &s_grid.g;
+    const uint8_t at = g->cursor;
+    bool fav = false;
+    const int rc = zvp_lut_toggle_favorite(&rt->lut, g->slots[at], &fav); /* refuses "no filter" */
+    zvp_logf("[lutgrid] fav slot=%u -> %d rc=%d", (unsigned)g->slots[at], fav ? 1 : 0, rc);
+    if (rc == 0 && g->cat == ZVP_LUT_CAT_FAV) { /* it left this list: stay near it */
+        zvp_lut_grid_set_cat(g, &rt->lut, ZVP_LUT_CAT_FAV);
+        g->cursor = at < g->count ? at : (uint8_t)(g->count - 1u);
+        zvp_lut_grid_scroll(g, (int)(g->cursor / ZVP_LUT_GRID_COLS) - (int)ZVP_LUT_GRID_ROWS + 1);
+    }
+    zvp_ui_lut_grid_refresh(ui, rt);
 }
 
 /* ---- screen ------------------------------------------------------------------ */
@@ -335,6 +357,7 @@ void zvp_ui_lut_grid_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
         const bool cur = (uint32_t)g->top_row * ZVP_LUT_GRID_COLS + t == g->cursor;
         zvp_ui_set_text_color_if_changed(s_grid.names[t], cur ? ZVP_COLOR_WHITE : ZVP_COLOR_TEXT_SUB);
         zvp_ui_set_hidden_if_changed(s_grid.marks[t], (uint32_t)slot != rt->lut.active_sel);
+        zvp_ui_set_hidden_if_changed(s_grid.stars[t], !zvp_lut_is_favorite(&rt->lut, (uint32_t)slot));
         if (cur) zvp_ui_set_focus_obj(ui, s_grid.tiles[t]);
     }
     grid_show_pics();
@@ -454,6 +477,14 @@ void zvp_ui_lut_grid_build(lv_obj_t *scr)
         lv_obj_align(mk, LV_ALIGN_TOP_LEFT, 3, 3);
         lv_obj_add_flag(mk, LV_OBJ_FLAG_HIDDEN);
         s_grid.marks[t] = mk;
+
+        lv_obj_t *st = zvp_ui_make_label(b, "\xee\x80\x8a", &zvp_font_lut_icons, ZVP_COLOR_WHITE);
+        lv_obj_set_style_bg_color(st, ZVP_COLOR_BG_BLACK, 0);
+        lv_obj_set_style_bg_opa(st, LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(st, 3, 0);
+        lv_obj_align(st, LV_ALIGN_TOP_RIGHT, -3, 3);
+        lv_obj_add_flag(st, LV_OBJ_FLAG_HIDDEN);
+        s_grid.stars[t] = st;
     }
 
     s_grid.lbl_full = zvp_ui_make_label(p, "", &zvp_font_zh24, ZVP_COLOR_WHITE);
