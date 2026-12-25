@@ -214,14 +214,20 @@ jobs:
 
       - name: Cross-compile ARM soft-float libzve10plugin.so
         run: |
+          rc=0
           cmake -G Ninja -B build-arm \
             -DCMAKE_TOOLCHAIN_FILE=cmake/zve10_arm_soft.cmake \
-            ${{ steps.flags.outputs.arm_args }} | tee cmake-arm-config.log
+            ${{ steps.flags.outputs.arm_args }} > cmake-arm-config.log 2>&1 || rc=$?
+          cat cmake-arm-config.log
+          [ "$rc" -eq 0 ] || exit "$rc"
           cmake --build build-arm --target zve10plugin -j"$(nproc)"
 
       - name: Verify ELF / ARMv7 soft-float / GLIBC <= 2.11.2 ABI
         run: |
-          python3 tools/verify_elf_abi.py build-arm/libzve10plugin.so | tee abi-verify.log
+          rc=0
+          python3 tools/verify_elf_abi.py build-arm/libzve10plugin.so > abi-verify.log 2>&1 || rc=$?
+          cat abi-verify.log
+          [ "$rc" -eq 0 ] || exit "$rc"
 
       - name: Package artifact & manifest
         env:
