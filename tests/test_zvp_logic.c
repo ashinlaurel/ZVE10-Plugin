@@ -3764,6 +3764,15 @@ static void test_palette_and_multi_float_touch(void)
     assert(zvp_palette_should_apply_now(&pal, 150u, true));
     assert(zvp_palette_should_apply_now(&pal, 200u, false));
 
+    /* 1b. Issue #159 回归：非中性调色盘稳态已应用后若内核 hook 掉线或强制恢复，必须重新置位 dirty */
+    zvp_palette_mark_applied(&pal, 200u);
+    assert(!pal.dirty);
+    assert(!zvp_palette_needs_resync(&pal, 25u, 25u, true, true, false));
+    assert(zvp_palette_needs_resync(&pal, 25u, 25u, false, true, false));
+    assert(zvp_palette_needs_resync(&pal, 25u, 25u, true, true, true));
+    assert(zvp_palette_needs_resync(&pal, 25u, 24u, true, true, false));
+    assert(zvp_palette_needs_resync(&pal, 25u, 25u, true, false, false));
+
     /* 重置仅归零当前激活模式(WB)，保留 STYLE */
     zvp_palette_reset_active(&pal);
     assert(pal.wb_x10 == 0 && pal.wb_y10 == 0);
@@ -3775,6 +3784,8 @@ static void test_palette_and_multi_float_touch(void)
     zvp_lut_slot_packet_t stock_pkt, only_style_pkt, both_pkt;
     zvp_palette_set_coords(&pal, ZVP_PALETTE_MODE_STYLE, 0, 0);
     zvp_palette_set_coords(&pal, ZVP_PALETTE_MODE_WB, 0, 0);
+    assert(!zvp_palette_needs_resync(&pal, 25u, 25u, true, false, true));
+    assert(zvp_palette_needs_resync(&pal, 25u, 25u, true, true, false));
     zvp_palette_compose_packet(&pal, NULL, &stock_pkt);
     assert(stock_pkt.photo_matrix[0] == 1024 && stock_pkt.photo_matrix[4] == 1024 && stock_pkt.photo_matrix[8] == 1024);
     assert(stock_pkt.live_matrix[0] == 1024 && stock_pkt.live_matrix[4] == 1024 && stock_pkt.live_matrix[8] == 1024);

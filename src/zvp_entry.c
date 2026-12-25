@@ -1676,11 +1676,12 @@ int zvp_runtime_sync_palette(uint64_t now_ms, bool force)
         return 0;
     }
 #endif
-    if (!zvp_palette_is_neutral(&g_rt.palette)) {
-        if (g_rt.pal_last_base_sel != g_rt.lut.active_sel || !g_rt.lut.pal_override_active) {
-            g_rt.palette.dirty = true;
-        }
-    } else if (g_rt.lut.pal_override_active) {
+    if (zvp_palette_needs_resync(&g_rt.palette,
+                                 g_rt.lut.active_sel,
+                                 g_rt.pal_last_base_sel,
+                                 g_rt.lut.hook_installed,
+                                 g_rt.lut.pal_override_active,
+                                 force)) {
         g_rt.palette.dirty = true;
     }
 

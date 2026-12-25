@@ -82,6 +82,7 @@ static void process_lut_resume_and_watchdog(zvp_runtime_t *rt, uint64_t now)
             } else {
                 rt->lut.applied_grain = 0u;
             }
+            zvp_palette_mark_dirty(&rt->palette);
             rc = zvp_runtime_sync_palette(now, true);
         } else {
             rc = zvp_lut_force_refresh(&rt->lut);
