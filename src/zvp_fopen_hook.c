@@ -10,6 +10,7 @@ __asm__(".symver dlsym, dlsym@GLIBC_2.4");
 
 #if !defined(ZVP_HOST_TEST) && !defined(_WIN32)
 extern void zvp_logf(const char *fmt, ...);
+extern bool zvp_runtime_is_power_quiescing(void);
 extern void zvp_capture_probe_on_osal(uintptr_t lr, const char *tag,
                                       uint32_t msg_id, const uint8_t *data, uint32_t len);
 #endif
@@ -212,6 +213,9 @@ static volatile int g_osalsnd_0201_ready = 0;
 bool zvp_sound_hook_unregist_adf(uint8_t adf_id)
 {
 #if !defined(ZVP_HOST_TEST) && !defined(_WIN32)
+    if (zvp_runtime_is_power_quiescing()) {
+        return false;
+    }
     static zvp_fn_osalsnd_t real_fn = NULL;
     static zvp_fn_setseqid_t setseq_fn = NULL;
     void *cmn = __atomic_load_n(&g_osalsnd_cmn_self, __ATOMIC_ACQUIRE);

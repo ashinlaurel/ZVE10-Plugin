@@ -499,6 +499,21 @@ static void test_input_c1_and_flip(void)
     assert(pwr_off_seen);
     assert(zvp_input_step_power_state(&pwr_off_seen, 0x15010012u, 0u));
     assert(!pwr_off_seen);
+
+    /* 4d. 自动省电挂起静默 (Issue #152)：传感器噪声/0码/电源关机按下保持挂起，实体键或电源松开解除 */
+    volatile bool susp_active = false;
+    assert(!zvp_input_clear_suspend_on_input(&susp_active, ZVP_KEY_C1_DEFAULT, 1u));
+    susp_active = true;
+    assert(!zvp_input_clear_suspend_on_input(&susp_active, 0x150780c0u, 1u));
+    assert(!zvp_input_clear_suspend_on_input(&susp_active, 0u, 0u));
+    assert(!zvp_input_clear_suspend_on_input(&susp_active, ZVP_KEY_POWER, 1u));
+    assert(susp_active);
+    assert(zvp_input_clear_suspend_on_input(&susp_active, ZVP_KEY_C1_DEFAULT, 1u));
+    assert(!susp_active);
+    assert(!zvp_input_clear_suspend_on_input(&susp_active, ZVP_KEY_C1_DEFAULT, 1u));
+    susp_active = true;
+    assert(zvp_input_clear_suspend_on_input(&susp_active, 0x15010012u, 0u));
+    assert(!susp_active);
     /* 重新按 C1 打开菜单继续后续滚轮与触摸测试 */
     assert((zvp_input_process_key(&st, ZVP_KEY_C1_DEFAULT, true, 2750) & ZVP_ACT_DEFER_C1) != 0u);
     assert((zvp_input_tick(&st, 3260) & ZVP_ACT_TOGGLE_MENU) != 0u);

@@ -30,6 +30,10 @@ static void process_lut_resume_and_watchdog(zvp_runtime_t *rt, uint64_t now)
         !rt->boot_evaluated || !rt->lut.bundle_ready) {
         return;
     }
+    /* 唤醒静默窗口内不触碰 /dev/mem 巡检、VTable/SHM 重装或 viewUnified2 预览刷新 (Issue #152) */
+    if (rt->wake_quiet_until_ms != 0u && now < rt->wake_quiet_until_ms) {
+        return;
+    }
 
 #if ZVP_FEAT_PALETTE
     bool pal_active = !zvp_palette_is_neutral(&rt->palette);
@@ -1181,8 +1185,9 @@ static bool mod_lut_tick(zvp_runtime_t *rt, uint64_t now_ms,
         s_prev_pb_active = cur_pb;
     }
 
-    if (__atomic_exchange_n(&rt->lut_rearm_pending, false, __ATOMIC_ACQ_REL) &&
-        !zvp_runtime_is_power_quiescing() && !cur_pb) {
+    bool in_wake_quiet = (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms);
+    if (!in_wake_quiet && !zvp_runtime_is_power_quiescing() && !cur_pb &&
+        __atomic_exchange_n(&rt->lut_rearm_pending, false, __ATOMIC_ACQ_REL)) {
         (void)zvp_lut_rearm_live_lut3d(&rt->lut);
     }
 
@@ -1218,16 +1223,18 @@ static bool mod_lut_tick(zvp_runtime_t *rt, uint64_t now_ms,
     }
 
 #if ZVP_FEAT_PALETTE
-    uint64_t lut_t0 = zvp_monotonic_ms();
-    int sync_rc = zvp_runtime_sync_palette(lut_t0, false);
-    if (rt->palette.dragging) {
-        uint64_t lut_dt = zvp_monotonic_ms() - lut_t0;
-        rt->ui.pal_drag_anim_cnt++;
-        if (lut_dt > 0u || sync_rc != 0) {
-            rt->ui.pal_drag_sync_cnt++;
-        }
-        if ((uint32_t)lut_dt > rt->ui.pal_drag_max_lut_ms) {
-            rt->ui.pal_drag_max_lut_ms = (uint32_t)lut_dt;
+    if (!in_wake_quiet || rt->palette.dragging) {
+        uint64_t lut_t0 = zvp_monotonic_ms();
+        int sync_rc = zvp_runtime_sync_palette(lut_t0, false);
+        if (rt->palette.dragging) {
+            uint64_t lut_dt = zvp_monotonic_ms() - lut_t0;
+            rt->ui.pal_drag_anim_cnt++;
+            if (lut_dt > 0u || sync_rc != 0) {
+                rt->ui.pal_drag_sync_cnt++;
+            }
+            if ((uint32_t)lut_dt > rt->ui.pal_drag_max_lut_ms) {
+                rt->ui.pal_drag_max_lut_ms = (uint32_t)lut_dt;
+            }
         }
     }
 #endif
@@ -1324,6 +1331,30 @@ static bool mod_color_cal_tick(zvp_runtime_t *rt, uint64_t now_ms,
     if (zvp_runtime_is_power_quiescing()) {
         return false;
     }
+    /* 唤醒静默窗口内跳过原生亮度 Model 查询与 VPH /dev/mem 补刷，结束后再错峰 300ms 恢复 (Issue #152) */
+    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms) {
+        return false;
+    }
+    if (rt->cal_resume_pending &&
+        (rt->wake_quiet_until_ms == 0u || now_ms >= rt->wake_quiet_until_ms + 300u)) {
+        char reason_buf[24];
+        snprintf(reason_buf, sizeof(reason_buf), "%s",
+                 rt->cal_resume_reason[0] ? rt->cal_resume_reason : "?");
+        rt->cal_resume_pending = false;
+        rt->cal_resume_reason[0] = '\0';
+        zvp_logf("[wake] cal restore begin (%s)", reason_buf);
+        int vrc = zvp_color_cal_verify_once(&rt->color_cal);
+        zvp_logf("[wake] cal restore end rc=%d reapply=%u src=%u",
+                 vrc,
+                 (unsigned)rt->color_cal.reapply_count,
+                 (unsigned)rt->color_cal.src_active_count);
+        if (vrc > 0) {
+            zvp_logf("[cal] 休眠/息屏唤醒(%s)检测到重置，已重刷源模板 (#%u src=%u)",
+                     reason_buf,
+                     (unsigned)rt->color_cal.reapply_count,
+                     (unsigned)rt->color_cal.src_active_count);
+        }
+    }
     uint32_t prev_cal_reapply = rt->color_cal.reapply_count;
     bool prev_hw_br = rt->color_cal.has_hw_bright;
     uint8_t prev_br_lv = rt->color_cal.active_bright;
@@ -1353,16 +1384,15 @@ static bool mod_color_cal_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_
 
 static void mod_color_cal_resume(zvp_runtime_t *rt, const char *reason)
 {
-    if (zvp_color_cal_verify_once(&rt->color_cal) > 0) {
-        zvp_logf("[cal] 休眠/息屏唤醒(%s)检测到重置，已重刷源模板 (#%u src=%u)",
-                 reason ? reason : "?",
-                 (unsigned)rt->color_cal.reapply_count,
-                 (unsigned)rt->color_cal.src_active_count);
-    }
+    rt->cal_resume_pending = true;
+    snprintf(rt->cal_resume_reason, sizeof(rt->cal_resume_reason), "%s",
+             reason ? reason : "?");
 }
 
 static int mod_color_cal_reset_factory(zvp_runtime_t *rt)
 {
+    rt->cal_resume_pending = false;
+    rt->cal_resume_reason[0] = '\0';
     return zvp_color_cal_shutdown_reset(&rt->color_cal, true);
 }
 
@@ -1488,6 +1518,10 @@ static bool mod_rec_lock_tick(zvp_runtime_t *rt, uint64_t now_ms,
     if (zvp_runtime_is_power_quiescing()) {
         return false;
     }
+    /* 唤醒静默窗口内暂缓 rec_lock 轮询，避免唤醒瞬间敲打 viewUnified2.so 原厂 WB 读取 (Issue #152) */
+    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms) {
+        return false;
+    }
     bool overlay_dirty = false;
     uint32_t cur_seq = __atomic_load_n(&rt->input.awb_lock_toggle_seq, __ATOMIC_ACQUIRE);
     if (cur_seq != rt->handled_awb_lock_seq) {
@@ -1511,7 +1545,9 @@ static bool mod_rec_lock_tick(zvp_runtime_t *rt, uint64_t now_ms,
 
 static bool mod_rec_lock_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
 {
-    (void)now_ms;
+    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms) {
+        return false;
+    }
     uint32_t cur_seq = __atomic_load_n(&rt->input.awb_lock_toggle_seq, __ATOMIC_ACQUIRE);
     return cur_seq != rt->handled_awb_lock_seq ||
            zvp_rec_lock_needs_fast_tick(&rt->rec_lock);

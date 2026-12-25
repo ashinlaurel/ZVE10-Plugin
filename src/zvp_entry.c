@@ -79,7 +79,8 @@ bool zvp_runtime_is_bypassed(void)
 bool zvp_runtime_is_power_quiescing(void)
 {
     return __atomic_load_n(&g_rt.shutting_down, __ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE);
+           __atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&g_rt.suspend_active, __ATOMIC_ACQUIRE);
 }
 
 bool zvp_runtime_should_handle_native_touch(void)
@@ -1184,7 +1185,7 @@ static void runtime_step_mode_dial(uint64_t now, bool *io_render_now)
         zvp_bridge_read_shoot_state(&ss);
         env.interrupted = !ss.valid || ss.playback || ss.recording ||
                           in->menu_visible || in->lut_drawer_open ||
-                          __atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE);
+                          zvp_runtime_is_power_quiescing();
         uint8_t resolved_cat = ZVP_DIAL_CATEGORY_UNKNOWN;
         if (mode_dial_resolve_category(&ss, &resolved_cat, &bk_ok, &cat_mismatch, &bk_cat)) {
             env.category = resolved_cat;
@@ -2357,9 +2358,9 @@ static void format_resume_reasons(uint32_t mask, char *buf, size_t cap)
 }
 #endif
 
-/* 唤醒静默窗口：原厂 viewUnified2 / 音频子系统在唤醒后需要时间重建，
- * 窗口内只做纯内存/SHM 恢复，暂缓 preview get_stock/submit 与快门音 ADF 热重构 (Issue #152) */
-#define ZVP_WAKE_QUIET_MS        3000u
+/* 唤醒静默窗口：原厂 viewUnified2 / VPH / 音频子系统在唤醒后需要时间重建，
+ * 窗口内暂停 LUT/校色/预览与快门音热重构，窗口结束后按 LUT(+2.5s) -> Cal(+2.8s) -> Sound(+4.0s) 错峰恢复 (Issue #152) */
+#define ZVP_WAKE_QUIET_MS        2500u
 #define ZVP_WAKE_SOUND_EXTRA_MS  1500u
 
 static void trigger_visual_resume(const char *reason)
@@ -2981,8 +2982,40 @@ void zvp_runtime_ui_frame_tick(void)
         return;
     }
 
-    if (__atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE)) {
-        /* 关机瞬态静默：通知注册模块、降回默认 30Hz 节奏并冻结轮询与日志 */
+    if (__atomic_load_n(&g_rt.suspend_active, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE)) {
+        /* 兜底自愈：若 MprIf::Suspend 置位后系统经 STR/非按键事件唤醒或中途取消休眠，
+         * 未触发 UBbbSuspend(false) 时由时钟跳变 / UI 停顿 / 8s 存活超时自动解除挂起静默 */
+        uint64_t check_now = zvp_monotonic_ms();
+        bool woke = false;
+        int64_t ref_ms = 0;
+        bool is_boot = false;
+        if (read_str_ref_clock_ms(&ref_ms, &is_boot) &&
+            g_rt.has_wall_mono_diff && g_rt.wall_mono_is_boottime == is_boot) {
+            int64_t delta = (ref_ms - (int64_t)check_now) - g_rt.last_wall_mono_diff_ms;
+            if (delta < 0) delta = -delta;
+            if (delta > 1500LL) {
+                woke = true;
+            }
+        }
+        uint64_t enter_ms = __atomic_load_n(&g_rt.suspend_enter_ms, __ATOMIC_ACQUIRE);
+        if (!woke && g_rt.last_resume_check_ms != 0u && check_now > g_rt.last_resume_check_ms + 3000u) {
+            woke = true;
+        }
+        if (!woke && enter_ms != 0u && check_now >= enter_ms + 8000u) {
+            woke = true;
+        }
+        if (woke) {
+            __atomic_store_n(&g_rt.suspend_active, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_rt.suspend_enter_ms, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_rt.power_resume_ms, check_now, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_rt.power_resume_seq, 1u, __ATOMIC_ACQ_REL);
+        }
+    }
+
+    if (__atomic_load_n(&g_rt.power_off_seen, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_rt.suspend_active, __ATOMIC_ACQUIRE)) {
+        /* 关机/自动休眠瞬态静默：通知注册模块、降回默认 30Hz 节奏并冻结轮询与日志 */
         size_t mod_cnt = 0u;
         const zvp_module_t *const *mods = zvp_modules_get(&mod_cnt);
         for (size_t i = 0u; i < mod_cnt; ++i) {
@@ -3513,6 +3546,12 @@ static uint32_t dispatch_event_fast(const zvp_infra_input_event_t *ev, bool nati
         int16_t raw_x = ZVP_TOUCH_UNPACK_X(ev->w1);
         int16_t raw_y = ZVP_TOUCH_UNPACK_Y(ev->w1);
         bool is_down = (ev->w2 != 0u);
+        if (is_down && __atomic_exchange_n(&g_rt.suspend_active, false, __ATOMIC_ACQ_REL)) {
+            uint64_t tnow = zvp_monotonic_ms();
+            __atomic_store_n(&g_rt.suspend_enter_ms, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_rt.power_resume_ms, tnow, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_rt.power_resume_seq, 1u, __ATOMIC_ACQ_REL);
+        }
         bool was_down = g_rt.input.touch_pressed;
         static uint8_t s_last_native_mask = 0u;
         if (is_down && !was_down &&
@@ -3569,8 +3608,13 @@ static uint32_t dispatch_event_fast(const zvp_infra_input_event_t *ev, bool nati
 
     uint32_t keycode = ev->w0;
     uint64_t now = zvp_monotonic_ms();
-    if (zvp_input_step_power_state(&g_rt.power_off_seen, keycode, ev->w2)) {
-        g_rt.power_resume_ms = now;
+    bool pwr_woke = zvp_input_step_power_state(&g_rt.power_off_seen, keycode, ev->w2);
+    bool susp_woke = zvp_input_clear_suspend_on_input(&g_rt.suspend_active, keycode, ev->w2);
+    if (susp_woke) {
+        __atomic_store_n(&g_rt.suspend_enter_ms, 0u, __ATOMIC_RELEASE);
+    }
+    if (pwr_woke || susp_woke) {
+        __atomic_store_n(&g_rt.power_resume_ms, now, __ATOMIC_RELEASE);
         __atomic_add_fetch(&g_rt.power_resume_seq, 1u, __ATOMIC_ACQ_REL);
     }
     /* S2 快门全按按下 (0x15010030)：不拦截，仅异步触发自定义快门音 */
@@ -4844,10 +4888,17 @@ static void notify_power_suspend_state(bool entering)
         return;
     }
     if (entering) {
+        __atomic_store_n(&g_rt.suspend_enter_ms, zvp_monotonic_ms(), __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rt.suspend_active, true, __ATOMIC_RELEASE);
         __atomic_store_n(&s_saw_suspend_for_resume, true, __ATOMIC_RELEASE);
-    } else if (__atomic_exchange_n(&s_saw_suspend_for_resume, false, __ATOMIC_ACQ_REL)) {
-        /* 休眠唤醒必定通知色彩引擎等模块重刷硬件 SRAM（避免浅休眠 DRAM 未清零时漏刷 3D LUT） */
-        __atomic_add_fetch(&g_rt.power_resume_seq, 1u, __ATOMIC_ACQ_REL);
+    } else {
+        __atomic_store_n(&g_rt.suspend_active, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_rt.suspend_enter_ms, 0u, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&s_saw_suspend_for_resume, false, __ATOMIC_ACQ_REL)) {
+            /* 休眠唤醒必定通知色彩引擎等模块重刷硬件 SRAM（避免浅休眠 DRAM 未清零时漏刷 3D LUT） */
+            __atomic_store_n(&g_rt.power_resume_ms, zvp_monotonic_ms(), __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_rt.power_resume_seq, 1u, __ATOMIC_ACQ_REL);
+        }
     }
 #else
     (void)entering;
