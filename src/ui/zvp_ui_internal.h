@@ -347,6 +347,8 @@ void zvp_ui_edit_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);
 bool zvp_ui_edit_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act);
 void zvp_ui_edit_tick(zvp_runtime_t *rt, uint64_t now_ms);
 #endif
+/* Starts USB streaming once the panel has closed. */
+void zvp_ui_quick_usb_tick(zvp_runtime_t *rt);
 /* Quick panel, a view of the drawer (overlay_quick.c). */
 void zvp_ui_quick_build(lv_obj_t *scr);
 void zvp_ui_quick_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);

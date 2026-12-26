@@ -2404,6 +2404,105 @@ bool zvp_bridge_recall_apply(uint8_t category, unsigned slot)
     return true;
 }
 
+/* ----------------------------------------------------------------------------
+ * USB, viewUnified2 FW 2.03. The settings are the camera menu's own items:
+ *   191 USB Connection     0 Auto, 1 Mass Storage, 2 MTP, 3 PC Remote
+ *   195 USB Power Supply   0 On, 1 Off
+ *   193 Still Img. Save Dest. (PC Remote)  0 PC only, 1 PC+Camera, 2 Camera only
+ *   728 USB Streaming, an action: what the custom button does. It keeps the movie
+ *       format aside and opens the streaming screen; Centre there ends it.
+ * Slots of the manager: 3 get, 7 caution, 9 greyed out, 17 set, 22 run.
+ * -------------------------------------------------------------------------- */
+#define ZVP_USB_CONN_FUNC    191
+#define ZVP_USB_SAVE_FUNC    193
+#define ZVP_USB_POWER_FUNC   195
+#define ZVP_USB_STREAM_FUNC  728
+
+static void *usb_manager(const uintptr_t **out_vtable)
+{
+    void *manager = mode_dial_pp_manager();
+    const uintptr_t vb = zvp_hal_find_module_base("viewUnified2.so");
+    if (!manager || vb == 0u) return NULL;
+    const uint32_t *table = (const uint32_t *)(vb + ZVP_RECALL_FUNC_TABLE);
+    const uintptr_t *vt = NULL;
+    memcpy(&vt, manager, sizeof(vt));
+    if (table[ZVP_USB_CONN_FUNC] != 0x16u || table[ZVP_USB_POWER_FUNC] != 0u ||
+        table[ZVP_USB_SAVE_FUNC] != 0x107u || table[ZVP_USB_STREAM_FUNC] != 0x1d4u ||
+        vt[7] != vb + 0x48d987u || vt[9] != vb + 0x48d957u || vt[22] != vb + 0x48d82du) {
+        return NULL;
+    }
+    *out_vtable = vt;
+    return manager;
+}
+
+static int usb_get(void *manager, int func)
+{
+    int v = -1;
+    s_expmode.pp_get(manager, func, &v);
+    return v;
+}
+
+zvp_usb_mode_t zvp_bridge_usb_mode_read(void)
+{
+    const uintptr_t *vt = NULL;
+    void *manager = usb_manager(&vt);
+    if (!manager) return ZVP_USB_UNKNOWN;
+    switch (usb_get(manager, ZVP_USB_CONN_FUNC)) {
+    case 0:  return ZVP_USB_AUTO;
+    case 1:  return ZVP_USB_FILES;
+    case 2:  return ZVP_USB_MTP;
+    case 3:  return usb_get(manager, ZVP_USB_POWER_FUNC) == 0 ? ZVP_USB_CHARGE : ZVP_USB_REMOTE;
+    default: return ZVP_USB_UNKNOWN;
+    }
+}
+
+int zvp_bridge_usb_mode_set(zvp_usb_mode_t mode)
+{
+    typedef int  (*grey_t)(void *manager, int func);
+    typedef void (*run_t)(void *manager, int func);
+    typedef int  (*caution_t)(void *manager, int func, int *caution);
+    const uintptr_t *vt = NULL;
+    void *manager = usb_manager(&vt);
+    if (!manager) return -ENOSYS;
+    grey_t grey;
+    memcpy(&grey, &vt[9], sizeof(grey));
+    const int func = mode == ZVP_USB_STREAM ? ZVP_USB_STREAM_FUNC : ZVP_USB_CONN_FUNC;
+    const int greyed = grey(manager, func) & 0xff;
+    zvp_shoot_state_t now;
+    zvp_bridge_read_shoot_state(&now);
+    if (mode == ZVP_USB_STREAM) {
+        caution_t caution;
+        run_t run;
+        memcpy(&caution, &vt[7], sizeof(caution));
+        memcpy(&run, &vt[22], sizeof(run));
+        int why = 0;
+        (void)caution(manager, func, &why);
+        zvp_logf("[usb] stream grey=%d caution=0x%x rec=%d play=%d", greyed, (unsigned)why,
+                 now.recording ? 1 : 0, now.playback ? 1 : 0);
+        if (greyed || why != 0 || !now.valid || now.recording || now.playback || now.camera_menu) return -EBUSY;
+        run(manager, func);
+        return 0;
+    }
+    if (mode != ZVP_USB_FILES && mode != ZVP_USB_CHARGE) return -EINVAL;
+    const int conn = usb_get(manager, ZVP_USB_CONN_FUNC), power = usb_get(manager, ZVP_USB_POWER_FUNC);
+    const int save = usb_get(manager, ZVP_USB_SAVE_FUNC);
+    if (greyed || now.recording) {
+        zvp_logf("[usb] refused grey=%d rec=%d conn=%d", greyed, now.recording ? 1 : 0, conn);
+        return -EBUSY;
+    }
+    if (mode == ZVP_USB_CHARGE) {
+        /* A computer may take the camera for a remote session: photos must stay on the card. */
+        if (save == 0) s_expmode.pp_set(manager, ZVP_USB_SAVE_FUNC, 1);
+        if (usb_get(manager, ZVP_USB_SAVE_FUNC) == 0) return -EIO;
+        if (power != 0) s_expmode.pp_set(manager, ZVP_USB_POWER_FUNC, 0);
+    }
+    s_expmode.pp_set(manager, ZVP_USB_CONN_FUNC, mode == ZVP_USB_FILES ? 1 : 3);
+    zvp_logf("[usb] mode=%d conn=%d->%d power=%d->%d save=%d->%d", (int)mode,
+             conn, usb_get(manager, ZVP_USB_CONN_FUNC), power, usb_get(manager, ZVP_USB_POWER_FUNC),
+             save, usb_get(manager, ZVP_USB_SAVE_FUNC));
+    return zvp_bridge_usb_mode_read() == mode ? 0 : -EIO;
+}
+
 void zvp_bridge_read_shoot_state(zvp_shoot_state_t *out)
 {
     if (!out) {

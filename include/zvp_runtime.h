@@ -176,6 +176,21 @@ int zvp_bridge_shoot_auto_commit(uint8_t category);
 bool zvp_bridge_recall_ready(uint8_t category, unsigned slot);
 int  zvp_bridge_recall_active(uint8_t category);
 bool zvp_bridge_recall_apply(uint8_t category, unsigned slot);
+/* USB, through Sony's own menu items. FILES = mass storage; CHARGE = power without
+ * a drive, the camera stays usable; STREAM = Sony's USB Streaming screen. */
+typedef enum zvp_usb_mode {
+    ZVP_USB_FILES = 0,
+    ZVP_USB_CHARGE,
+    ZVP_USB_STREAM,
+    ZVP_USB_MODE_COUNT,
+    ZVP_USB_AUTO,    /* set in the camera menu */
+    ZVP_USB_MTP,
+    ZVP_USB_REMOTE,  /* PC Remote, power supply off */
+    ZVP_USB_UNKNOWN,
+} zvp_usb_mode_t;
+zvp_usb_mode_t zvp_bridge_usb_mode_read(void);
+/* 0 = done. -EBUSY: the camera does not allow it now. UI thread only. */
+int  zvp_bridge_usb_mode_set(zvp_usb_mode_t mode);
 bool zvp_bridge_shoot_category_read(uint8_t *out_category);
 /* 写入原厂拍摄类别备份 0x01071D27 (0=拍照 / 1=录像 / 2=S&Q)，用于模式键跳过 S&Q */
 int zvp_bridge_write_shoot_category(uint8_t raw_category);

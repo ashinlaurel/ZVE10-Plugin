@@ -39,7 +39,8 @@ typedef enum quick_item {
     QUICK_FRAME,
     QUICK_DEXP,
     QUICK_METER,
-    QUICK_MENU, /* alone in the last row, over its full width */
+    QUICK_USB,
+    QUICK_MENU, /* the rest of the last row */
     QUICK_ITEM_COUNT
 } quick_item_t;
 
@@ -69,6 +70,9 @@ typedef struct quick_ui {
     uint64_t   pend_ms;
     uint64_t   live_ms;
     uint64_t   msg_until_ms;
+    uint8_t    usb;         /* zvp_usb_mode_t, read when the panel opens and after a change */
+    bool       usb_stream;  /* "Stream" is picked, Centre starts it */
+    bool       usb_start;   /* start it when the panel is gone */
     char       msg[96];
     lv_point_t press;
 } quick_ui_t;
@@ -103,6 +107,7 @@ static bool quick_available(uint32_t item)
     case QUICK_WB_LOCK: return ZVP_FEAT_REC_LOCK != 0;
     case QUICK_FRAME:   return ZVP_FEAT_ASPECT != 0;
     case QUICK_DEXP:    return ZVP_FEAT_DOUBLE_EXP != 0;
+    case QUICK_USB:     return ZVP_FEAT_ZOOM_LEVER != 0; /* shares its way into the camera menu */
     default:            return item < QUICK_ITEM_COUNT;
     }
 }
@@ -119,6 +124,7 @@ static const char *quick_name(uint32_t item)
     case QUICK_FRAME:   return ZVP_TR("构图", "Frame lines", "Khung hình", "フレーム", "เฟรม", "Garis bingkai");
     case QUICK_DEXP:    return ZVP_TR("双重曝光", "Double exp.", "Phơi sáng kép", "多重露光", "ซ้อนภาพ", "Eksposur ganda");
     case QUICK_METER:   return ZVP_TR("曝光表", "Exp. meter", "Đo sáng", "露出", "Exp. meter", "Meter");
+    case QUICK_USB:     return "USB";
     default:            return ZVP_TR("菜单", "Full menu", "Menu", "メニュー", "เมนู", "Menu lengkap");
     }
 }
@@ -158,6 +164,7 @@ static uint32_t quick_count(uint32_t item)
         return (uint32_t)n + 1u;
     }
 #endif
+    case QUICK_USB:     return ZVP_USB_MODE_COUNT;
     case QUICK_FILTER:
     case QUICK_WB_LOCK: return 2u;
     default:            return 0u;
@@ -192,6 +199,7 @@ static uint32_t quick_get(const zvp_runtime_t *rt, uint32_t item)
 #if ZVP_FEAT_REC_LOCK
     case QUICK_WB_LOCK: return zvp_rec_lock_is_awb_locked(&rt->rec_lock) ? 1u : 0u;
 #endif
+    case QUICK_USB:     return s_quick.usb_stream ? (uint32_t)ZVP_USB_STREAM : s_quick.usb;
     case QUICK_FILTER:  return rt->lut.active_sel > 0u ? 1u : 0u;
     default:            return 0u;
     }
@@ -260,6 +268,19 @@ static void quick_set(zvp_runtime_t *rt, uint32_t item, uint32_t v)
         if (rc < 0) {
             quick_say(ZVP_TR("AWB 锁定失败", "White balance must be on Auto", "Cần AWB", "AWBのみ", "AWB เท่านั้น", "WB harus Auto"));
             rc = 0;
+        }
+        break;
+#endif
+#if ZVP_FEAT_ZOOM_LEVER
+    case QUICK_USB:
+        s_quick.usb_stream = v == (uint32_t)ZVP_USB_STREAM; /* only picked; Centre starts it */
+        if (s_quick.usb_stream || v == s_quick.usb) return;
+        rc = zvp_bridge_usb_mode_set((zvp_usb_mode_t)v);
+        s_quick.usb = (uint8_t)zvp_bridge_usb_mode_read();
+        if (rc == 0) {
+            quick_say(v == (uint32_t)ZVP_USB_FILES
+                      ? ZVP_TR("重新插拔 USB 线", "Opens the card on a computer. Replug the cable", "Files", "Files", "Files", "Files")
+                      : ZVP_TR("重新插拔 USB 线", "Power only, keeps shooting. Replug the cable", "Charge", "Charge", "Charge", "Charge"));
         }
         break;
 #endif
@@ -351,6 +372,17 @@ static void quick_value_text(const zvp_runtime_t *rt, uint32_t item, uint32_t v,
             return;
         }
         break;
+    case QUICK_USB:
+        switch (v) {
+        case ZVP_USB_FILES:  t = ZVP_TR("存储", "Files", "Files", "Files", "Files", "Files"); break;
+        case ZVP_USB_CHARGE: t = ZVP_TR("充电", "Charge", "Charge", "Charge", "Charge", "Charge"); break;
+        case ZVP_USB_STREAM: t = ZVP_TR("直播", "Stream >", "Stream >", "Stream >", "Stream >", "Stream >"); break;
+        case ZVP_USB_AUTO:   t = "Auto"; break;
+        case ZVP_USB_MTP:    t = "MTP"; break;
+        case ZVP_USB_REMOTE: t = "PC Remote"; break;
+        default:             t = "-"; break;
+        }
+        break;
     case QUICK_MENU:
         t = "C1";
         break;
@@ -368,6 +400,7 @@ static bool quick_is_on(const zvp_runtime_t *rt, uint32_t item, uint32_t v)
 #if ZVP_FEAT_DOUBLE_EXP
     if (item == QUICK_DEXP) return zvp_dexp_is_active(&rt->dexp);
 #endif
+    if (item == QUICK_USB) return v == (uint32_t)ZVP_USB_CHARGE || v == (uint32_t)ZVP_USB_STREAM;
     (void)rt;
     return quick_count(item) > 0u && v != quick_neutral(item);
 }
@@ -492,6 +525,14 @@ static void quick_press(zvp_runtime_t *rt, const char *src)
         }
         break;
 #endif
+    case QUICK_USB:
+        if (s_quick.usb_stream) {
+            zvp_ui_lut_drawer_close(rt, "quick_stream");
+            s_quick.usb_start = true;
+            return;
+        }
+        quick_set(rt, item, s_quick.usb == ZVP_USB_FILES ? ZVP_USB_CHARGE : ZVP_USB_FILES);
+        break;
     case QUICK_MENU:
         zvp_ui_lut_drawer_close(rt, "quick_menu");
         rt->input.menu_visible = true;
@@ -517,8 +558,8 @@ static void quick_wheel(zvp_runtime_t *rt, int dir)
     const uint32_t n = quick_count(item);
     if (n == 0u || s_quick.in_share) return;
     int v = (int)quick_shown(rt, item) + dir;
-    if (item == QUICK_BRIGHT) {
-        v = quick_shown(rt, item) >= n ? 0 : (v + (int)n) % (int)n;
+    if (item == QUICK_BRIGHT || item == QUICK_USB) {
+        v = quick_shown(rt, item) >= n ? (dir < 0 && item == QUICK_USB ? (int)n - 1 : 0) : (v + (int)n) % (int)n;
     }
     if (v < 0 || v >= (int)n) return;
     s_quick.pend = true;
@@ -538,7 +579,7 @@ static void quick_move(zvp_runtime_t *rt, int dx, int dy)
                 return;
             }
         }
-        if (dy > 0) s_quick.cursor = QUICK_MENU; /* the last row is one wide tile */
+        if (dy > 0) s_quick.cursor = QUICK_MENU; /* the last tile is wider */
         return;
     }
     do {
@@ -680,12 +721,32 @@ void zvp_ui_quick_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
         hint = s_quick.msg;
     } else if (s_quick.cursor == QUICK_BRIGHT) {
         hint = ZVP_TR("OK / 拨轮: 0, +2, 晴朗", "Centre or lower dial: 0, +2, Sunny", "OK: 0, +2, Nắng", "OK: 0, +2, 屋外晴天", "OK: 0, +2, แดดจ้า", "OK: 0, +2, Cerah");
+    } else if (s_quick.cursor == QUICK_USB && quick_shown(rt, QUICK_USB) == (uint32_t)ZVP_USB_STREAM) {
+        hint = ZVP_TR("OK: 开始直播", "Centre: start streaming. Centre again ends it", "OK: Stream", "OK: Stream", "OK: Stream", "OK: Stream");
+    } else if (s_quick.cursor == QUICK_USB) {
+        hint = ZVP_TR("拨轮: 存储 / 充电 / 直播", "Lower dial: Files, Charge, Stream", "Files, Charge, Stream", "Files, Charge, Stream", "Files, Charge, Stream", "Files, Charge, Stream");
     } else if (quick_count(s_quick.cursor) > 2u) {
         hint = ZVP_TR("OK: 开启 / 关闭", "Lower dial: change    Centre: on / off", "OK: Bật / Tắt", "OK: 入 / 切", "OK: เปิด / ปิด", "Dial: ubah    OK: on / off");
     } else {
         hint = "";
     }
     zvp_ui_set_label_if_changed(s_quick.lbl_hint, hint);
+}
+
+void zvp_ui_quick_usb_tick(zvp_runtime_t *rt)
+{
+#if ZVP_FEAT_ZOOM_LEVER
+    if (!rt || !s_quick.usb_start || s_quick.opened || rt->input.lut_drawer_open) return;
+    s_quick.usb_start = false;
+    if (zvp_bridge_usb_mode_set(ZVP_USB_STREAM) == 0) return;
+    zvp_ui_quick_request(true); /* back to the panel, to say so */
+    zvp_input_set_lut_drawer_open(&rt->input, true);
+    zvp_runtime_handle_action_mask(ZVP_ACT_TOGGLE_LUT_DRAWER);
+    quick_say(txt_failed());
+    zvp_ui_quick_refresh(&rt->ui, rt);
+#else
+    (void)rt;
+#endif
 }
 
 void zvp_ui_quick_tick(zvp_runtime_t *rt)
@@ -715,6 +776,11 @@ void zvp_ui_quick_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
         s_quick.in_share = false;
         s_quick.pend = false;
         s_quick.msg_until_ms = 0u;
+        s_quick.usb_stream = false;
+        s_quick.usb_start = false;
+#if ZVP_FEAT_ZOOM_LEVER
+        s_quick.usb = (uint8_t)zvp_bridge_usb_mode_read();
+#endif
 #if ZVP_FEAT_COLOR_CAL
         (void)zvp_color_cal_sync_external_bright(&rt->color_cal, zvp_monotonic_ms());
 #endif
@@ -781,7 +847,7 @@ void zvp_ui_quick_build(lv_obj_t *scr)
     for (uint32_t i = 0u; i < QUICK_ITEM_COUNT; ++i) {
         lv_obj_t *b = quick_button(p, QUICK_X + (int32_t)(i % QUICK_COLS) * QUICK_PITCH_X,
                                    QUICK_Y + (int32_t)(i / QUICK_COLS) * QUICK_PITCH_Y,
-                                   i == QUICK_MENU ? QUICK_TILE_W + 2 * QUICK_PITCH_X : QUICK_TILE_W,
+                                   i == QUICK_MENU ? QUICK_TILE_W + QUICK_PITCH_X : QUICK_TILE_W,
                                    QUICK_TILE_H);
         lv_obj_add_flag(b, LV_OBJ_FLAG_PRESS_LOCK);
         lv_obj_add_event_cb(b, on_quick_touch, LV_EVENT_PRESSED, (void *)(uintptr_t)i);

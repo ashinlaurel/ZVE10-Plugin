@@ -1930,6 +1930,7 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms)
 {
+    zvp_ui_quick_usb_tick(rt);
 #if ZVP_FEAT_PHOTO_EDIT
     if (rt && rt->input.lut_drawer_open && rt->input.photo_edit) {
         zvp_ui_edit_tick(rt, now_ms);
