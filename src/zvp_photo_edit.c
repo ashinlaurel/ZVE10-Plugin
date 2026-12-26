@@ -12,6 +12,13 @@
 
 #include "tjpgd.h"
 
+#if defined(__arm__) && !defined(ZVP_HOST_TEST)
+/* The camera has glibc 2.11.2: ask for the old versions, as zvp_double_exp.c does. */
+__asm__(".symver pthread_create, pthread_create@GLIBC_2.4");
+__asm__(".symver pthread_join, pthread_join@GLIBC_2.4");
+__asm__(".symver pthread_attr_setstacksize, pthread_attr_setstacksize@GLIBC_2.4");
+#endif
+
 enum {
     PE_HEAD       = 128 * 1024,
     PE_READ       = 256 * 1024,
