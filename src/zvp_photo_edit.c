@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__arm__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "zvp_darkroom.h"
 #include "zvp_double_exp.h"
@@ -53,9 +57,15 @@ static int clampi(int v, int lo, int hi)
 
 static uint64_t now_us(void)
 {
+#if defined(__arm__) && defined(SYS_clock_gettime)
+    int32_t t[2] = { 0, 0 }; /* direct: the toolchain's clock_gettime is __clock_gettime64@GLIBC_2.34 */
+    (void)syscall(SYS_clock_gettime, CLOCK_MONOTONIC, t);
+    return (uint64_t)(uint32_t)t[0] * 1000000u + (uint32_t)t[1] / 1000u;
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+#endif
 }
 
 /* Own versions: a new toolchain would tie powf and friends to a C library newer
