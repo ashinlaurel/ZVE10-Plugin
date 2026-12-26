@@ -39,6 +39,7 @@ extern "C" {
 #define ZVP_SAFETY_CODE_VMA           0x6472B000u
 #define ZVP_SAFETY_CODE_PA            0x0472B000u
 #define ZVP_SAFETY_STILL_STUB_VMA     0x6472B000u
+#define ZVP_SAFETY_CODE_MAX           256u
 
 #define ZVP_SAFETY_SITE_STILL_BL_PA   0x03BC9572u /* bl #0x63bd3fdc -> bl #0x6472b000 */
 
@@ -51,11 +52,13 @@ extern "C" {
 
 #define ZVP_SAFETY_SHM_MAGIC          0x5A565353u /* "ZVSS" */
 #define ZVP_SAFETY_FLAG_STILL_ACT     (1u << 1)
+#define ZVP_SAFETY_FLAG_METER         (1u << 3) /* hook wanted for its report only */
+#define ZVP_SAFETY_FLAG_HARD          (1u << 2) /* A + Auto ISO: never slower than still_tv */
 
 /* 严格 32 字节（单条 Cortex-A5 32B L1 D-Cache 缓存行，保证 RTOS DCIMVAC 原子可见） */
 typedef struct zvp_safety_shm {
     uint32_t magic;       /* +0x00 */
-    uint32_t flags;       /* +0x04: bit1=still_active */
+    uint32_t flags;       /* +0x04: bit1=still_active, bit2=hard limit, bit3=meter */
     uint32_t reserved0;   /* +0x08: 保留对齐占位 */
     uint32_t still_tv;    /* +0x0C: Still Q8.8 APEX min Tv */
     uint32_t still_denom; /* +0x10: Still fraction denominator */
@@ -72,8 +75,14 @@ typedef struct zvp_safety_still_stat {
     uint8_t  last_r0;      /* +0x08: (uint8)[EC_ctx+0x37c] (FW SET_STROBE_MODE，非 P/A/S/M) */
     uint8_t  last_r1;      /* +0x09: (uint8)[EC_ctx+0x744] (FW SET_SHUT_DRIVE_MODE，ZV-E10 P/A 常为 2) */
     uint8_t  last_mode;    /* +0x0A: (uint8)[EC_ctx+0x2e0] (Still=0/4, Movie/S&Q=1..3, 0x63e18dfc) */
-    uint8_t  pad;          /* +0x0B */
-    uint32_t reserved[5];  /* +0x0C..0x1F */
+    uint8_t  last_exp;     /* +0x0B: (uint8)[EC_ctx+0x2d8] exposure mode (0 P, 1 A, 2 S, 3 M) */
+    uint16_t last_slow_tv; /* +0x0C: [EC_ctx+0x4bc] slowest shutter in force (0 = none) */
+    uint16_t last_iso;     /* +0x0E: (uint16)[EC_ctx+0x35c] ISO setting (0 = AUTO) */
+    int16_t  ev_gap;       /* +0x10: [AE+0x134] exposure error in Q8.8 stops, negative = dark */
+    int16_t  ev_gap_mm;    /* +0x12: [AE+0x132] */
+    uint16_t ev_min;       /* +0x14: [AE+0x72] darkest scene the limits can expose */
+    uint16_t ev_max;       /* +0x16: [AE+0x74] brightest one */
+    uint32_t reserved[2];  /* +0x18..0x1F */
 } zvp_safety_still_stat_t;
 
 typedef enum zvp_safety_preset {
@@ -116,6 +125,8 @@ typedef struct zvp_safety_shutter_ctx {
     uint8_t             manual_focal_idx;/* 手动镜头焦距表索引 (默认 50mm) */
     uint8_t             mult_idx;        /* 焦距倍率索引 (默认 1.0x) */
     bool                crop_15x;        /* APS-C 1.5x 等效焦距开关 (默认 true) */
+    bool                hard_limit;      /* A + Auto ISO: hold the shutter at the ISO maximum (default true) */
+    bool                meter;           /* the exposure meter needs the hook's report (default false) */
     zvp_safety_hotkey_t hotkey;          /* 物理快捷按键绑定 */
 
     /* 运行时状态与计算结果 */
@@ -140,6 +151,9 @@ typedef struct zvp_safety_shutter_ctx {
     uint8_t  last_still_mode;
     uint16_t last_still_orig_tv;
     uint16_t last_still_out_tv;
+    uint8_t  last_still_exp;
+    uint16_t last_still_slow_tv;
+    uint16_t last_still_iso;
     uint32_t last_still_log_flags;
 } zvp_safety_shutter_ctx_t;
 
@@ -163,6 +177,9 @@ void zvp_safety_recompute(zvp_safety_shutter_ctx_t *ctx);
 
 /* 校验 ORIL v4 并下发 Stub / Hook / SHM 状态 */
 int  zvp_safety_apply(zvp_safety_shutter_ctx_t *ctx);
+
+/* One report line of the still hook; < 0 when the hook is not there. */
+int  zvp_safety_read_stat(const zvp_safety_shutter_ctx_t *ctx, zvp_safety_still_stat_t *out);
 
 /* 定时轮询：当电子镜头焦距变化时自动重算并更新 SHM（内部零开销，仅变化时写 SHM） */
 bool zvp_safety_poll_lens(zvp_safety_shutter_ctx_t *ctx);

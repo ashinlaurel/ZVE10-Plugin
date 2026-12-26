@@ -108,7 +108,7 @@ Open **Image -> Video Sampling & Bitrate** to switch readout and encoding pipeli
 
 ## 6. Virtual Mode Dial, Shooting Tools & Native Enhancements
 
-- **Virtual Mode Dial** (details in [virtual-mode-dial.md](virtual-mode-dial.md)): Assign **Zoom Lever W/T** or **Hold Center** under **Control** to switch P/A/S/M/Auto/Scene/Movie/S&Q and Picture Profiles on-screen.
+- **Virtual Mode Dial** (details in [virtual-mode-dial.md](virtual-mode-dial.md)): Assign **Zoom Lever W/T** or **Hold Center** under **Control** to pick A, M, Auto or a registered camera set (1 = in-camera, M1-M4 = memory card) on-screen, plus the Picture Profile for A and M. P and S stay in the camera menu.
 - **Skip S&Q Mode**: Enable **Control -> Skip S&Q Mode** so the top mode button cycles directly between **Still and Movie** without actually showing the S&Q view (preventing S&Q from stopping Free Run Timecode; if already in S&Q, pressing the mode button still returns cleanly to Still).
 - **Focus Bracket / Film Bracket / Double Exposure** (under **Tools**):
   - **Focus Bracket**: Automated multi-step focus sequence with lens telemetry.
@@ -116,7 +116,8 @@ Open **Image -> Video Sampling & Bitrate** to switch readout and encoding pipeli
   - **Double Exposure**: 5 in-camera integer blend modes (Screen/Lighten/Average/Weighted/Multiply) with ghost preview and EXIF preservation.
 - **Native MENU & Fn Touch**: Touch and swipe stock MENU tabs/rows/popups and the Fn grid whenever the plugin menu is hidden (toggle under **Control -> Menu/Fn Touch**).
 - **Playback Focus Box**: Reads Sony MakerNote (`0x2027`/`0x2037`) in single-photo playback to display the focus frame with orientation tracking, RAW+JPEG protection, and auto-hide in zoom/grid/video views (toggle under **Display -> PB Focus Box**).
-- **Safety Shutter**: Automatically enforces a minimum still shutter speed scaled by real-time equivalent focal length (isolated from movie paths).
+- **Safety Shutter**: Automatically enforces a minimum still shutter speed scaled by real-time equivalent focal length (isolated from movie paths). **Never Slower (A)**, on by default, makes that speed a hard limit in A mode with Auto ISO: once ISO reaches the maximum you set, the shutter stays where it is and the photo gets darker instead. Turn it off to get Sony's behavior, where the shutter slows down again at the ISO maximum. P, S, M, a fixed ISO and movies are not limited.
+- **Exposure Meter** (Safety Shutter page, or the quick panel): a -3..+3 stop scale that tells how far a photo will be from the exposure the camera wants once shutter, aperture and ISO are at their limits, and why (`ISO MAX · 1/100 HELD`, `TOO DARK`, `TOO BRIGHT`). **Auto** shows it only when the photo is off by 1/3 stop or more. It is the camera's own measurement, read five times a second. Exposure compensation you set yourself is not counted as an error. Photos only.
 
 ---
 

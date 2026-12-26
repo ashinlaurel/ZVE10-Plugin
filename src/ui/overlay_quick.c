@@ -17,9 +17,9 @@ enum {
     QUICK_X        = 12,
     QUICK_Y        = 14,
     QUICK_TILE_W   = 200,
-    QUICK_TILE_H   = 112,
+    QUICK_TILE_H   = 84,
     QUICK_PITCH_X  = 208,
-    QUICK_PITCH_Y  = 120,
+    QUICK_PITCH_Y  = 92,
     QUICK_FOOT_Y   = 384,
     QUICK_REST_MS  = 150,  /* the wheel has stopped: apply the value */
     QUICK_LIVE_MS  = 250,
@@ -38,7 +38,8 @@ typedef enum quick_item {
     QUICK_ASSIST,
     QUICK_FRAME,
     QUICK_DEXP,
-    QUICK_MENU,
+    QUICK_METER,
+    QUICK_MENU, /* alone in the last row, over its full width */
     QUICK_ITEM_COUNT
 } quick_item_t;
 
@@ -54,6 +55,7 @@ typedef struct quick_ui {
     lv_obj_t *share_txt;
     lv_obj_t *share_btn;
     lv_obj_t *share_btn_lbl;
+    lv_obj_t *share_dark; /* "screen off" button, while sharing runs */
     lv_obj_t *codes;     /* only while sharing runs */
 
     uint8_t    cursor;
@@ -83,6 +85,11 @@ void zvp_ui_quick_request(bool on)
     s_quick.wanted = on;
 }
 
+bool zvp_ui_quick_share_open(void)
+{
+    return s_quick.opened && s_quick.in_share;
+}
+
 /* ---- the switches ------------------------------------------------------------ */
 
 static bool quick_available(uint32_t item)
@@ -91,6 +98,7 @@ static bool quick_available(uint32_t item)
     case QUICK_SHARE:   return ZVP_FEAT_FILE_SHARE != 0;
     case QUICK_BRIGHT:
     case QUICK_ASSIST:  return ZVP_FEAT_COLOR_CAL != 0;
+    case QUICK_METER:
     case QUICK_SHUTTER: return ZVP_FEAT_SAFETY_SHUTTER != 0;
     case QUICK_WB_LOCK: return ZVP_FEAT_REC_LOCK != 0;
     case QUICK_FRAME:   return ZVP_FEAT_ASPECT != 0;
@@ -110,6 +118,7 @@ static const char *quick_name(uint32_t item)
     case QUICK_ASSIST:  return ZVP_TR("监看还原", "View assist", "Xem log", "Log", "Log", "Bantu lihat");
     case QUICK_FRAME:   return ZVP_TR("构图", "Frame lines", "Khung hình", "フレーム", "เฟรม", "Garis bingkai");
     case QUICK_DEXP:    return ZVP_TR("双重曝光", "Double exp.", "Phơi sáng kép", "多重露光", "ซ้อนภาพ", "Eksposur ganda");
+    case QUICK_METER:   return ZVP_TR("曝光表", "Exp. meter", "Đo sáng", "露出", "Exp. meter", "Meter");
     default:            return ZVP_TR("菜单", "Full menu", "Menu", "メニュー", "เมนู", "Menu lengkap");
     }
 }
@@ -124,16 +133,23 @@ static const char *txt_on(void)
     return ZVP_TR("开启", "On", "Bật", "入", "เปิด", "On");
 }
 
+#if ZVP_FEAT_COLOR_CAL
+/* The three levels worth a button. Any other one, set elsewhere, is shown as it is. */
+static const uint8_t k_bright[] = { ZVP_CAL_BRIGHT_0, ZVP_CAL_BRIGHT_P2, ZVP_CAL_BRIGHT_SUNNY };
+#define QUICK_BRIGHT_N ((uint32_t)sizeof(k_bright))
+#endif
+
 /* How many values the wheel walks through; 0 = Centre only. */
 static uint32_t quick_count(uint32_t item)
 {
     switch (item) {
 #if ZVP_FEAT_COLOR_CAL
-    case QUICK_BRIGHT:  return ZVP_CAL_BRIGHT_COUNT;
+    case QUICK_BRIGHT:  return QUICK_BRIGHT_N;
     case QUICK_ASSIST:  return (uint32_t)ZVP_CAL_MON_COUNT + 1u; /* the last one is false colour */
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
     case QUICK_SHUTTER: return ZVP_SAFETY_PRESET_COUNT;
+    case QUICK_METER:   return ZVP_EV_METER_MODE_COUNT;
 #endif
 #if ZVP_FEAT_ASPECT
     case QUICK_FRAME: {
@@ -151,9 +167,6 @@ static uint32_t quick_count(uint32_t item)
 /* The value that counts as "off". */
 static uint32_t quick_neutral(uint32_t item)
 {
-#if ZVP_FEAT_COLOR_CAL
-    if (item == QUICK_BRIGHT) return ZVP_CAL_BRIGHT_0;
-#endif
     (void)item;
     return 0u;
 }
@@ -162,11 +175,16 @@ static uint32_t quick_get(const zvp_runtime_t *rt, uint32_t item)
 {
     switch (item) {
 #if ZVP_FEAT_COLOR_CAL
-    case QUICK_BRIGHT:  return rt->color_cal.active_bright;
+    case QUICK_BRIGHT: {
+        uint32_t i = 0u;
+        while (i < QUICK_BRIGHT_N && k_bright[i] != rt->color_cal.active_bright) ++i;
+        return i;
+    }
     case QUICK_ASSIST:  return rt->color_cal.false_color ? (uint32_t)ZVP_CAL_MON_COUNT : rt->color_cal.monitor_lut;
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
     case QUICK_SHUTTER: return (uint32_t)rt->safety.preset;
+    case QUICK_METER:   return (uint32_t)rt->ev_meter.mode;
 #endif
 #if ZVP_FEAT_ASPECT
     case QUICK_FRAME:   return rt->aspect.enabled ? rt->aspect.preset_idx + 1u : 0u;
@@ -204,7 +222,7 @@ static void quick_set(zvp_runtime_t *rt, uint32_t item, uint32_t v)
     switch (item) {
 #if ZVP_FEAT_COLOR_CAL
     case QUICK_BRIGHT:
-        rc = zvp_color_cal_select_bright(&rt->color_cal, (uint8_t)v, true, true, now);
+        rc = zvp_color_cal_select_bright(&rt->color_cal, k_bright[v], true, true, now);
         break;
     case QUICK_ASSIST:
         if (v == (uint32_t)ZVP_CAL_MON_COUNT) {
@@ -218,6 +236,10 @@ static void quick_set(zvp_runtime_t *rt, uint32_t item, uint32_t v)
         break;
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
+    case QUICK_METER:
+        rc = zvp_runtime_set_ev_meter((zvp_ev_meter_mode_t)v);
+        zvp_runtime_save_prefs();
+        break;
     case QUICK_SHUTTER:
         rt->safety.preset = (zvp_safety_preset_t)v;
         rc = zvp_safety_apply(&rt->safety);
@@ -283,7 +305,7 @@ static void quick_value_text(const zvp_runtime_t *rt, uint32_t item, uint32_t v,
 #endif
 #if ZVP_FEAT_COLOR_CAL
     case QUICK_BRIGHT:
-        t = zvp_cal_bright_label((uint8_t)v, true);
+        t = zvp_cal_bright_label(v < QUICK_BRIGHT_N ? k_bright[v] : rt->color_cal.active_bright, true);
         break;
     case QUICK_ASSIST:
         if (v == (uint32_t)ZVP_CAL_MON_COUNT) {
@@ -294,6 +316,9 @@ static void quick_value_text(const zvp_runtime_t *rt, uint32_t item, uint32_t v,
         break;
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
+    case QUICK_METER:
+        t = zvp_ui_ev_meter_mode_label((zvp_ev_meter_mode_t)v);
+        break;
     case QUICK_SHUTTER: {
         if (v == (uint32_t)ZVP_SAFETY_PRESET_STEADY || v == (uint32_t)ZVP_SAFETY_PRESET_ACTION) {
             const zvp_safety_speed_item_t *sp = zvp_safety_speed_at(
@@ -410,6 +435,7 @@ static void quick_share_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
                                 : ready  ? ZVP_TR("关闭", "Stop sharing", "Tắt", "停止", "ปิด", "Henti")
                                          : ZVP_TR("开启", "Start again", "Bật", "開始", "เปิด", "Mulai lagi"));
     quick_codes_show(sh, ready);
+    zvp_ui_set_hidden_if_changed(s_quick.share_dark, !ready);
     zvp_ui_set_focus_obj(ui, s_quick.share_btn);
 }
 
@@ -472,6 +498,11 @@ static void quick_press(zvp_runtime_t *rt, const char *src)
         zvp_runtime_handle_action_mask(ZVP_ACT_TOGGLE_MENU);
         return;
     default: {
+        if (item == QUICK_BRIGHT) { /* no "off": Centre goes round */
+            const uint32_t next = quick_get(rt, item) + 1u;
+            quick_set(rt, item, next < quick_count(item) ? next : 0u);
+            break;
+        }
         const uint32_t off = quick_neutral(item);
         quick_set(rt, item, quick_get(rt, item) != off ? off : s_quick.last[item]);
         break;
@@ -485,7 +516,10 @@ static void quick_wheel(zvp_runtime_t *rt, int dir)
     const uint32_t item = s_quick.cursor;
     const uint32_t n = quick_count(item);
     if (n == 0u || s_quick.in_share) return;
-    const int v = (int)quick_shown(rt, item) + dir;
+    int v = (int)quick_shown(rt, item) + dir;
+    if (item == QUICK_BRIGHT) {
+        v = quick_shown(rt, item) >= n ? 0 : (v + (int)n) % (int)n;
+    }
     if (v < 0 || v >= (int)n) return;
     s_quick.pend = true;
     s_quick.pend_item = (uint8_t)item;
@@ -504,6 +538,7 @@ static void quick_move(zvp_runtime_t *rt, int dx, int dy)
                 return;
             }
         }
+        if (dy > 0) s_quick.cursor = QUICK_MENU; /* the last row is one wide tile */
         return;
     }
     do {
@@ -523,6 +558,11 @@ bool zvp_ui_quick_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act)
         if (act & (ZVP_ACT_NAV_UP | ZVP_ACT_NAV_LEFT) && !(act & (ZVP_ACT_DIAL_NEXT | ZVP_ACT_DIAL_PREV))) {
             s_quick.in_share = false; /* sharing goes on */
         }
+#if ZVP_FEAT_FILE_SHARE
+        else if (act & ZVP_ACT_NAV_DOWN) {
+            zvp_ui_share_dark_now();
+        }
+#endif
     } else if (act & (ZVP_ACT_DIAL_NEXT | ZVP_ACT_DIAL_PREV)) {
         const int dir = (act & ZVP_ACT_DIAL_NEXT) ? 1 : -1;
         if (ZVP_ACT_IS_TOP_DIAL(act)) quick_move(rt, dir, 0);
@@ -573,6 +613,14 @@ static void on_quick_share_btn(lv_event_t *e)
     zvp_runtime_t *rt = zvp_runtime_get();
     if (rt && s_quick.opened && s_quick.in_share) quick_press(rt, "touch");
 }
+
+#if ZVP_FEAT_FILE_SHARE
+static void on_quick_share_dark(lv_event_t *e)
+{
+    zvp_ui_set_state_if_changed(lv_event_get_target_obj(e), LV_STATE_FOCUSED, false);
+    if (s_quick.opened && s_quick.in_share) zvp_ui_share_dark_now();
+}
+#endif
 
 static void on_quick_share_back(lv_event_t *e)
 {
@@ -630,6 +678,8 @@ void zvp_ui_quick_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
     const char *hint;
     if (s_quick.msg_until_ms != 0u) {
         hint = s_quick.msg;
+    } else if (s_quick.cursor == QUICK_BRIGHT) {
+        hint = ZVP_TR("OK / 拨轮: 0, +2, 晴朗", "Centre or lower dial: 0, +2, Sunny", "OK: 0, +2, Nắng", "OK: 0, +2, 屋外晴天", "OK: 0, +2, แดดจ้า", "OK: 0, +2, Cerah");
     } else if (quick_count(s_quick.cursor) > 2u) {
         hint = ZVP_TR("OK: 开启 / 关闭", "Lower dial: change    Centre: on / off", "OK: Bật / Tắt", "OK: 入 / 切", "OK: เปิด / ปิด", "Dial: ubah    OK: on / off");
     } else {
@@ -722,9 +772,6 @@ void zvp_ui_quick_build(lv_obj_t *scr)
     memset(&s_quick, 0, sizeof(s_quick));
     s_quick.wanted = wanted;
     memset(s_quick.last, 1, sizeof(s_quick.last));
-#if ZVP_FEAT_COLOR_CAL
-    s_quick.last[QUICK_BRIGHT] = ZVP_CAL_BRIGHT_SUNNY;
-#endif
 #if ZVP_FEAT_SAFETY_SHUTTER
     s_quick.last[QUICK_SHUTTER] = ZVP_SAFETY_PRESET_STEADY;
 #endif
@@ -734,20 +781,21 @@ void zvp_ui_quick_build(lv_obj_t *scr)
     for (uint32_t i = 0u; i < QUICK_ITEM_COUNT; ++i) {
         lv_obj_t *b = quick_button(p, QUICK_X + (int32_t)(i % QUICK_COLS) * QUICK_PITCH_X,
                                    QUICK_Y + (int32_t)(i / QUICK_COLS) * QUICK_PITCH_Y,
-                                   QUICK_TILE_W, QUICK_TILE_H);
+                                   i == QUICK_MENU ? QUICK_TILE_W + 2 * QUICK_PITCH_X : QUICK_TILE_W,
+                                   QUICK_TILE_H);
         lv_obj_add_flag(b, LV_OBJ_FLAG_PRESS_LOCK);
         lv_obj_add_event_cb(b, on_quick_touch, LV_EVENT_PRESSED, (void *)(uintptr_t)i);
         lv_obj_add_event_cb(b, on_quick_touch, LV_EVENT_RELEASED, (void *)(uintptr_t)i);
         if (!quick_available(i)) lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
         s_quick.tiles[i] = b;
         s_quick.names[i] = zvp_ui_make_label(b, quick_name(i), &zvp_font_zh20, ZVP_COLOR_TEXT_SUB_B1);
-        lv_obj_align(s_quick.names[i], LV_ALIGN_TOP_LEFT, 12, 14);
+        lv_obj_align(s_quick.names[i], LV_ALIGN_TOP_LEFT, 12, 7);
         lv_obj_t *v = zvp_ui_make_label(b, "", &zvp_font_zh24, ZVP_COLOR_TEXT_SUB);
         lv_label_set_long_mode(v, LV_LABEL_LONG_DOT);
         lv_obj_set_style_bg_color(v, ZVP_COLOR_WHITE, 0);
         lv_obj_set_style_pad_hor(v, 8, 0);
         lv_obj_set_style_pad_ver(v, 3, 0);
-        lv_obj_align(v, LV_ALIGN_BOTTOM_LEFT, 6, -12);
+        lv_obj_align(v, LV_ALIGN_BOTTOM_LEFT, 6, -5);
         s_quick.vals[i] = v;
     }
     s_quick.lbl_hint = zvp_ui_make_label(p, "", &zvp_font_zh18, ZVP_COLOR_TEXT_SUB_B1);
@@ -761,12 +809,19 @@ void zvp_ui_quick_build(lv_obj_t *scr)
     lv_obj_set_pos(s_quick.share_txt, 24, 16);
     lv_obj_set_width(s_quick.share_txt, 592);
     lv_label_set_long_mode(s_quick.share_txt, LV_LABEL_LONG_CLIP);
-    s_quick.share_btn = quick_button(s_quick.share, 24, 368, 280, 52);
+    s_quick.share_btn = quick_button(s_quick.share, 24, 368, 190, 52);
     lv_obj_add_event_cb(s_quick.share_btn, on_quick_share_btn, LV_EVENT_CLICKED, NULL);
     s_quick.share_btn_lbl = zvp_ui_make_label(s_quick.share_btn, "", &zvp_font_zh20, ZVP_COLOR_WHITE);
     lv_obj_center(s_quick.share_btn_lbl);
-    lv_obj_t *back = quick_button(s_quick.share, 330, 368, 280, 52);
+    lv_obj_t *back = quick_button(s_quick.share, 225, 368, 190, 52);
     lv_obj_add_event_cb(back, on_quick_share_back, LV_EVENT_CLICKED, NULL);
     lv_obj_center(zvp_ui_make_label(back, ZVP_TR("返回", "Up: back", "Quay lại", "戻る", "กลับ", "Atas: kembali"),
                                     &zvp_font_zh20, ZVP_COLOR_WHITE));
+#if ZVP_FEAT_FILE_SHARE
+    s_quick.share_dark = quick_button(s_quick.share, 426, 368, 190, 52);
+    lv_obj_add_event_cb(s_quick.share_dark, on_quick_share_dark, LV_EVENT_CLICKED, NULL);
+    lv_obj_center(zvp_ui_make_label(s_quick.share_dark,
+                                    ZVP_TR("下: 关屏", "Down: screen off", "Xuống: tắt MH", "下: 画面オフ", "ลง: ปิดจอ", "Bawah: layar mati"),
+                                    &zvp_font_zh20, ZVP_COLOR_WHITE));
+#endif
 }

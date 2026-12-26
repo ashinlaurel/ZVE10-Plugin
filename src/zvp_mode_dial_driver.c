@@ -15,13 +15,15 @@ bool zvp_mode_dial_mode_from_raw(int32_t raw, zvp_mode_dial_mode_t *out_mode)
 {
     zvp_mode_dial_mode_t mode;
     switch (raw) {
-    case ZVP_EXP_RAW_P: mode = ZVP_DIAL_P; break;
     case ZVP_EXP_RAW_A: mode = ZVP_DIAL_A; break;
-    case ZVP_EXP_RAW_S: mode = ZVP_DIAL_S; break;
     case ZVP_EXP_RAW_M: mode = ZVP_DIAL_M; break;
     default:
         if (ZVP_EXP_RAW_AUTO > 0 && raw == ZVP_EXP_RAW_AUTO) {
             mode = ZVP_DIAL_AUTO;
+            break;
+        }
+        if (raw >= ZVP_EXP_CODE_RECALL && raw < ZVP_EXP_CODE_RECALL + ZVP_DIAL_RECALL_COUNT) {
+            mode = (zvp_mode_dial_mode_t)(ZVP_DIAL_RECALL + (raw - ZVP_EXP_CODE_RECALL));
             break;
         }
         return false;
@@ -35,9 +37,7 @@ bool zvp_mode_dial_mode_from_raw(int32_t raw, zvp_mode_dial_mode_t *out_mode)
 int32_t zvp_mode_dial_raw_from_mode(zvp_mode_dial_mode_t mode)
 {
     switch (mode) {
-    case ZVP_DIAL_P: return ZVP_EXP_RAW_P;
     case ZVP_DIAL_A: return ZVP_EXP_RAW_A;
-    case ZVP_DIAL_S: return ZVP_EXP_RAW_S;
     case ZVP_DIAL_M: return ZVP_EXP_RAW_M;
     case ZVP_DIAL_AUTO: return ZVP_EXP_RAW_AUTO > 0 ? ZVP_EXP_RAW_AUTO : 0;
     default: return 0;
@@ -52,9 +52,9 @@ void zvp_mode_dial_default_scenes(zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COU
             .picture_profile = ZVP_DIAL_PP_KEEP,
         };
     }
-    scenes[ZVP_DIAL_MEMORY_1] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_M, ZVP_DIAL_PP_OFF};
-    scenes[ZVP_DIAL_MEMORY_2] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_M, 7};
-    scenes[ZVP_DIAL_MEMORY_3] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_M, 8};
+    for (int i = 0; i < ZVP_DIAL_RECALL_COUNT; ++i) {
+        scenes[ZVP_DIAL_RECALL + i].exposure_raw = ZVP_EXP_CODE_RECALL + i;
+    }
 }
 
 void zvp_mode_dial_queue_init(zvp_mode_dial_event_queue_t *q)
@@ -193,6 +193,12 @@ static bool scene_writable(const zvp_mode_dial_driver_t *drv, zvp_mode_dial_mode
         (mode == ZVP_DIAL_AUTO && category == ZVP_DIAL_CATEGORY_SQ)) {
         return false;
     }
+    if (scene->exposure_raw >= ZVP_EXP_CODE_RECALL &&
+        (category == ZVP_DIAL_CATEGORY_SQ || !drv->ops.recall_ready ||
+         !drv->ops.recall_ready(drv->ops.user, category,
+                                (unsigned)(scene->exposure_raw - ZVP_EXP_CODE_RECALL)))) {
+        return false;
+    }
     return scene->picture_profile == ZVP_DIAL_PP_KEEP ||
            (drv->ops.apply_pp && drv->last_pp != ZVP_DIAL_PP_KEEP &&
             scene->picture_profile >= ZVP_DIAL_PP_OFF && scene->picture_profile <= ZVP_DIAL_PP_MAX);
@@ -216,8 +222,15 @@ bool zvp_mode_dial_driver_read(zvp_mode_dial_driver_t *drv, zvp_mode_dial_readin
     drv->last_raw = raw;
     drv->last_pp = read_profile(drv, &pp) ? pp : ZVP_DIAL_PP_KEEP;
 
-    zvp_mode_dial_mode_t active;
-    bool exact = zvp_mode_dial_mode_from_raw(raw, &active);
+    zvp_mode_dial_mode_t active = ZVP_DIAL_AUTO;
+    bool exact = false;
+    for (unsigned mode = 0; !exact && mode < ZVP_DIAL_MODE_COUNT; ++mode) {
+        if (drv->scenes[mode].picture_profile == ZVP_DIAL_PP_KEEP &&
+            drv->scenes[mode].exposure_raw == raw) {
+            active = (zvp_mode_dial_mode_t)mode;
+            exact = true;
+        }
+    }
     if (exact && active == ZVP_DIAL_AUTO && category == ZVP_DIAL_CATEGORY_SQ) {
         exact = false;
     }
@@ -230,12 +243,13 @@ bool zvp_mode_dial_driver_read(zvp_mode_dial_driver_t *drv, zvp_mode_dial_readin
         ++drv->unknown_raw_reads;
     }
 
-    /* M overlaps all three shortcuts. Use the requested stop while it reads back,
+    /* M overlaps the scenes that add a PP to it. Use the requested stop while it reads back,
      * then keep that stop only for as long as its exposure and PP still match. */
     zvp_mode_dial_mode_t preferred = drv->pending_valid &&
                                     zvp_mode_dial_request_is_current(&drv->dial, &drv->pending)
                                     ? drv->pending.mode : drv->dial.actual;
-    if (preferred >= ZVP_DIAL_MEMORY_1 && preferred <= ZVP_DIAL_MEMORY_3 &&
+    if ((unsigned)preferred < ZVP_DIAL_MODE_COUNT &&
+        drv->scenes[preferred].picture_profile != ZVP_DIAL_PP_KEEP &&
         scene_matches(&drv->scenes[preferred], raw, drv->last_pp)) {
         active = preferred;
         exact = true;

@@ -325,6 +325,9 @@ void zvp_ui_build(zvp_ui_t *ui)
     zvp_ui_overlay_pb_focus_build(ui, ui->scr);
 #endif
     zvp_ui_overlay_status_build(ui, ui->scr);
+#if ZVP_FEAT_SAFETY_SHUTTER
+    zvp_ui_overlay_ev_meter_build(ui, ui->scr);
+#endif
 
     ui->active_page = def_page;
     ui->built = true;
@@ -583,6 +586,11 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
     bool show_awbl = false;
 #endif
     bool show_status = show_temp || show_awbl;
+#if ZVP_FEAT_SAFETY_SHUTTER
+    bool show_ev = zvp_runtime_ev_meter_shown(rt);
+#else
+    bool show_ev = false;
+#endif
 
 #if ZVP_FEAT_ASPECT
     bool show_aspect = zvp_aspect_should_display(&rt->aspect,
@@ -611,7 +619,7 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
 
     bool need_overlay = show_menu || show_drawer || show_mini || show_pal || show_pal_picker ||
                         show_aspect || show_toast || show_pb_focus || show_fb_hud || show_fbrk_hud ||
-                        show_dexp_hud || show_dexp_ghost || show_pose || show_status ||
+                        show_dexp_hud || show_dexp_ghost || show_pose || show_status || show_ev ||
                         show_lut_badge;
     static bool s_was_overlay = false;
 
@@ -623,7 +631,7 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
             if (rt->lvgl.initialized && !ui->built) {
                 if (show_menu || show_drawer || show_mini || show_pal ||
                     show_aspect || show_toast || show_fb_hud || show_fbrk_hud ||
-                    show_dexp_hud || show_dexp_ghost || show_pose || show_status ||
+                    show_dexp_hud || show_dexp_ghost || show_pose || show_status || show_ev ||
                     show_lut_badge) {
                     zvp_ui_build(ui);
 #if ZVP_FEAT_PB_FOCUS
@@ -652,6 +660,9 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
                 zvp_ui_overlay_pb_focus_sync(ui, show_pb_focus, pb_x, pb_y, pb_w, pb_h);
 #endif
                 zvp_ui_overlay_status_sync(ui, show_status, rt);
+#if ZVP_FEAT_SAFETY_SHUTTER
+                zvp_ui_overlay_ev_meter_sync(ui, show_ev, rt);
+#endif
 #if ZVP_FEAT_LUT
                 zvp_ui_overlay_lut_badge_sync(ui, show_lut_badge, rt);
 #endif
@@ -668,6 +679,9 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
                 zvp_ui_overlay_pb_focus_sync(ui, show_pb_focus, pb_x, pb_y, pb_w, pb_h);
 #endif
                 zvp_ui_overlay_status_sync(ui, show_status, rt);
+#if ZVP_FEAT_SAFETY_SHUTTER
+                zvp_ui_overlay_ev_meter_sync(ui, show_ev, rt);
+#endif
 #if ZVP_FEAT_LUT
                 zvp_ui_overlay_lut_badge_sync(ui, show_lut_badge, rt);
 #endif
@@ -762,6 +776,9 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
             zvp_ui_overlay_pb_focus_sync(ui, false, 0, 0, 0, 0);
 #endif
             zvp_ui_overlay_status_sync(ui, false, rt);
+#if ZVP_FEAT_SAFETY_SHUTTER
+            zvp_ui_overlay_ev_meter_sync(ui, false, rt);
+#endif
 #if ZVP_FEAT_LUT
             zvp_ui_overlay_lut_badge_sync(ui, false, rt);
 #endif
@@ -775,6 +792,9 @@ void zvp_ui_sync_overlay(zvp_ui_t *ui)
             zvp_ui_overlay_pb_focus_sync(ui, false, 0, 0, 0, 0);
 #endif
             zvp_ui_overlay_status_sync(ui, false, rt);
+#if ZVP_FEAT_SAFETY_SHUTTER
+            zvp_ui_overlay_ev_meter_sync(ui, false, rt);
+#endif
 #if ZVP_FEAT_LUT
             zvp_ui_overlay_lut_badge_sync(ui, false, rt);
 #endif

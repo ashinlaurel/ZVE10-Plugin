@@ -1222,6 +1222,8 @@ static bool dispatch_one_request(int cfd, zvp_share_ctx_t *ctx, uint8_t *io_buf,
         return false;
     }
 
+    __atomic_add_fetch(&ctx->http_requests, 1u, __ATOMIC_RELAXED);
+
     bool is_head = (strcmp(method, "HEAD") == 0);
     bool is_get  = (strcmp(method, "GET") == 0) || is_head;
     bool keep_alive = (strstr(req, "HTTP/1.1") != NULL) &&

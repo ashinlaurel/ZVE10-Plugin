@@ -6,6 +6,16 @@
 #include <assert.h>
 #include <stdio.h>
 
+/* The state machine and driver work with any eight stops. These tests use a generic
+ * set, P A S M 1 2 3 AUTO, in the eight positions. */
+#define T_P ((zvp_mode_dial_mode_t)0)
+#define T_A ((zvp_mode_dial_mode_t)1)
+#define T_S ((zvp_mode_dial_mode_t)2)
+#define T_M ((zvp_mode_dial_mode_t)3)
+#define T_1 ((zvp_mode_dial_mode_t)4)
+#define T_2 ((zvp_mode_dial_mode_t)5)
+#define T_3 ((zvp_mode_dial_mode_t)6)
+
 typedef struct {
     zvp_mode_dial_mode_t active;
     bool exact;
@@ -30,7 +40,7 @@ static bool read_mode(void *user, zvp_mode_dial_reading_t *reading)
 static mock_camera_t test_camera(void)
 {
     mock_camera_t camera = {
-        .active = ZVP_DIAL_P,
+        .active = T_P,
         .exact = true,
         .writable = ZVP_DIAL_ALL_MODES,
         .readable = true,
@@ -56,7 +66,7 @@ static void test_wrap_and_animation(void)
     /* W from P wraps to AUTO: P -> A -> S -> M -> 1 -> 2 -> 3 -> AUTO -> P. */
     step(&dial, &backend, -1, 0u);
     assert(dial.phase == ZVP_DIAL_SELECTING);
-    assert(dial.actual == ZVP_DIAL_P && dial.candidate == ZVP_DIAL_AUTO);
+    assert(dial.actual == T_P && dial.candidate == ZVP_DIAL_AUTO);
     const int32_t middle_w = zvp_mode_dial_rotation(&dial, ZVP_DIAL_ANIMATION_MS / 2u);
     const int32_t end_w = zvp_mode_dial_rotation(&dial, ZVP_DIAL_ANIMATION_MS);
     assert(end_w == -ZVP_DIAL_STEP_MDEG);
@@ -65,7 +75,7 @@ static void test_wrap_and_animation(void)
     zvp_mode_dial_cancel(&dial);
     camera.active = ZVP_DIAL_AUTO;
     step(&dial, &backend, 1, 250u);
-    assert(dial.actual == ZVP_DIAL_AUTO && dial.candidate == ZVP_DIAL_P);
+    assert(dial.actual == ZVP_DIAL_AUTO && dial.candidate == T_P);
     const int32_t start_t = zvp_mode_dial_rotation(&dial, 250u);
     const int32_t middle_t = zvp_mode_dial_rotation(&dial, 250u + ZVP_DIAL_ANIMATION_MS / 2u);
     const int32_t end_t = zvp_mode_dial_rotation(&dial, 250u + ZVP_DIAL_ANIMATION_MS);
@@ -83,13 +93,13 @@ static void test_release_debounce_and_single_request(void)
     zvp_mode_dial_set_context(&dial, ZVP_DIAL_CONTEXT_MOVIE, 9u);
 
     step(&dial, &backend, 1, 0u);
-    assert(dial.actual == ZVP_DIAL_P && dial.candidate == ZVP_DIAL_A);
+    assert(dial.actual == T_P && dial.candidate == T_A);
     assert(!zvp_mode_dial_tick(&dial, &backend, 10u + ZVP_DIAL_SETTLE_MS - 1u, &request));
     step(&dial, &backend, 1, 10u + ZVP_DIAL_SETTLE_MS - 1u);
-    assert(dial.candidate == ZVP_DIAL_S);
+    assert(dial.candidate == T_S);
     const uint64_t final_press = 2u * ZVP_DIAL_SETTLE_MS;
     assert(zvp_mode_dial_press(&dial, -1, &backend, final_press));
-    assert(dial.candidate == ZVP_DIAL_A);
+    assert(dial.candidate == T_A);
     const uint64_t final_release = final_press + ZVP_DIAL_HOLD_MS - 1u;
     assert(!zvp_mode_dial_tick(&dial, &backend, final_release, &request));
     zvp_mode_dial_release(&dial, -1, final_release);
@@ -98,22 +108,22 @@ static void test_release_debounce_and_single_request(void)
     assert(zvp_mode_dial_tick(&dial, &backend, commit_at, &request));
     assert(dial.phase == ZVP_DIAL_APPLYING);
     assert(request.context == ZVP_DIAL_CONTEXT_MOVIE && request.generation == 9u);
-    assert(request.id != 0u && request.mode == ZVP_DIAL_A);
-    assert(dial.actual == ZVP_DIAL_P);
+    assert(request.id != 0u && request.mode == T_A);
+    assert(dial.actual == T_P);
     zvp_mode_dial_request_t extra;
     assert(!zvp_mode_dial_tick(&dial, &backend, commit_at + 1u, &extra));
     assert(!zvp_mode_dial_confirm(&dial, &backend, commit_at + 2u, &extra));
     /* Lever presses while applying are owned but do not move the dial. */
     assert(zvp_mode_dial_press(&dial, 1, &backend, commit_at + 3u));
     zvp_mode_dial_release(&dial, 1, commit_at + 3u);
-    assert(dial.candidate == ZVP_DIAL_A);
+    assert(dial.candidate == T_A);
 
     const unsigned before_readback = camera.reads;
-    camera.active = ZVP_DIAL_A;
+    camera.active = T_A;
     const uint64_t confirm_at = commit_at + 4u;
     zvp_mode_dial_complete(&dial, &backend, &request, true, confirm_at);
     assert(camera.reads == before_readback + 1u);
-    assert(dial.phase == ZVP_DIAL_CONFIRMED && dial.actual == ZVP_DIAL_A);
+    assert(dial.phase == ZVP_DIAL_CONFIRMED && dial.actual == T_A);
     assert(!zvp_mode_dial_tick(&dial, &backend, confirm_at + ZVP_DIAL_CONFIRM_MS - 1u, &extra));
     assert(dial.phase == ZVP_DIAL_CONFIRMED);
     assert(!zvp_mode_dial_tick(&dial, &backend, confirm_at + ZVP_DIAL_CONFIRM_MS, &extra));
@@ -137,12 +147,12 @@ static void test_availability_rejection_and_cancellation(void)
 
     /* Missing A is skipped. A late loss of S rejects the pending choice. */
     camera.readable = true;
-    camera.writable = ZVP_DIAL_MODE_BIT(ZVP_DIAL_P) | ZVP_DIAL_MODE_BIT(ZVP_DIAL_S);
+    camera.writable = ZVP_DIAL_MODE_BIT(T_P) | ZVP_DIAL_MODE_BIT(T_S);
     step(&dial, &backend, 1, 40u);
-    assert(dial.candidate == ZVP_DIAL_S && dial.writable == camera.writable);
-    camera.writable = ZVP_DIAL_MODE_BIT(ZVP_DIAL_P) | ZVP_DIAL_MODE_BIT(ZVP_DIAL_A);
+    assert(dial.candidate == T_S && dial.writable == camera.writable);
+    camera.writable = ZVP_DIAL_MODE_BIT(T_P) | ZVP_DIAL_MODE_BIT(T_A);
     assert(!zvp_mode_dial_confirm(&dial, &backend, 80u, &request));
-    assert(dial.phase == ZVP_DIAL_REJECTED && dial.candidate == ZVP_DIAL_S);
+    assert(dial.phase == ZVP_DIAL_REJECTED && dial.candidate == T_S);
     assert(!zvp_mode_dial_tick(&dial, &backend, 80u + ZVP_DIAL_REJECT_MS - 1u, &request));
     assert(dial.phase == ZVP_DIAL_REJECTED);
     assert(!zvp_mode_dial_tick(&dial, &backend, 80u + ZVP_DIAL_REJECT_MS, &request));
@@ -150,8 +160,8 @@ static void test_availability_rejection_and_cancellation(void)
 
     /* A new press during the rejection feedback starts over from the camera state. */
     step(&dial, &backend, 1, 1000u);
-    assert(dial.candidate == ZVP_DIAL_A);
-    camera.writable = ZVP_DIAL_MODE_BIT(ZVP_DIAL_P);
+    assert(dial.candidate == T_A);
+    camera.writable = ZVP_DIAL_MODE_BIT(T_P);
     assert(!zvp_mode_dial_confirm(&dial, &backend, 1020u, &request));
     assert(dial.phase == ZVP_DIAL_REJECTED);
     camera.writable = ZVP_DIAL_ALL_MODES;
@@ -162,14 +172,14 @@ static void test_availability_rejection_and_cancellation(void)
     zvp_mode_dial_cancel(&dial);
     step(&dial, &backend, 1, 1100u);
     step(&dial, &backend, -1, 1120u);
-    assert(dial.candidate == ZVP_DIAL_P);
+    assert(dial.candidate == T_P);
     assert(!zvp_mode_dial_confirm(&dial, &backend, 1140u, &request));
     assert(dial.phase == ZVP_DIAL_HIDDEN);
 
-    camera.writable = ZVP_DIAL_MODE_BIT(ZVP_DIAL_P);
+    camera.writable = ZVP_DIAL_MODE_BIT(T_P);
     uint32_t detents = dial.detents;
     step(&dial, &backend, -1, 1160u);
-    assert(dial.candidate == ZVP_DIAL_P && dial.detents == detents);
+    assert(dial.candidate == T_P && dial.detents == detents);
     assert(!zvp_mode_dial_confirm(&dial, &backend, 1180u, &request));
     camera.writable = 0u;
     assert(!zvp_mode_dial_press(&dial, 1, &backend, 1190u));
@@ -182,14 +192,14 @@ static void test_availability_rejection_and_cancellation(void)
     step(&dial, &backend, 1, 1200u);
     step(&dial, &backend, -1, 1220u);
     assert(zvp_mode_dial_confirm(&dial, &backend, 1240u, &request));
-    assert(request.mode == ZVP_DIAL_P && dial.phase == ZVP_DIAL_APPLYING);
+    assert(request.mode == T_P && dial.phase == ZVP_DIAL_APPLYING);
     camera.exact = true;
     zvp_mode_dial_complete(&dial, &backend, &request, true, 1250u);
     assert(dial.phase == ZVP_DIAL_CONFIRMED);
 
-    camera.active = ZVP_DIAL_S;
+    camera.active = T_S;
     step(&dial, &backend, -1, 1500u);
-    assert(dial.actual == ZVP_DIAL_S && dial.candidate == ZVP_DIAL_A);
+    assert(dial.actual == T_S && dial.candidate == T_A);
     zvp_mode_dial_cancel(&dial);
     assert(!zvp_mode_dial_tick(&dial, &backend, 3000u, &request));
     assert(dial.phase == ZVP_DIAL_HIDDEN);
@@ -220,24 +230,24 @@ static void test_failure_timeout_and_late_results(void)
 
     step(&dial, &backend, 1, 30u);
     assert(zvp_mode_dial_confirm(&dial, &backend, 50u, &mismatch));
-    camera.active = ZVP_DIAL_S;
+    camera.active = T_S;
     zvp_mode_dial_complete(&dial, &backend, &mismatch, true, 55u);
     assert(dial.phase == ZVP_DIAL_REJECTED);
-    assert(dial.actual == ZVP_DIAL_S);
+    assert(dial.actual == T_S);
 
     /* The right detent but not every setting of it (e.g. profile not written). */
     step(&dial, &backend, 1, 60u);
-    assert(dial.candidate == ZVP_DIAL_M);
+    assert(dial.candidate == T_M);
     assert(zvp_mode_dial_confirm(&dial, &backend, 70u, &inexact));
-    camera.active = ZVP_DIAL_M;
+    camera.active = T_M;
     camera.exact = false;
     zvp_mode_dial_complete(&dial, &backend, &inexact, true, 75u);
     assert(dial.phase == ZVP_DIAL_REJECTED);
-    camera.active = ZVP_DIAL_S;
+    camera.active = T_S;
     camera.exact = true;
 
     step(&dial, &backend, 1, 100u);
-    assert(dial.actual == ZVP_DIAL_S && dial.candidate == ZVP_DIAL_M);
+    assert(dial.actual == T_S && dial.candidate == T_M);
     assert(zvp_mode_dial_confirm(&dial, &backend, 120u, &expired));
     const unsigned before_timeout = camera.reads;
     const uint64_t time_out = 120u + ZVP_DIAL_TIMEOUT_MS;
@@ -249,11 +259,11 @@ static void test_failure_timeout_and_late_results(void)
     assert(!zvp_mode_dial_request_is_current(&dial, &expired));
     /* Still S: the rejection stays. Then the stock setter commits late (r107). */
     assert(!zvp_mode_dial_tick(&dial, &backend, time_out + 5u, &fresh));
-    assert(dial.phase == ZVP_DIAL_REJECTED && dial.late_mode == ZVP_DIAL_M);
-    camera.active = ZVP_DIAL_M;
+    assert(dial.phase == ZVP_DIAL_REJECTED && dial.late_mode == T_M);
+    camera.active = T_M;
     assert(!zvp_mode_dial_tick(&dial, &backend, time_out + 10u, &fresh));
     assert(dial.phase == ZVP_DIAL_CONFIRMED && dial.late_mode == ZVP_DIAL_MODE_UNKNOWN);
-    camera.active = ZVP_DIAL_S;
+    camera.active = T_S;
 
     /* A slower scene (still/movie switch) extends its own deadline only. */
     zvp_mode_dial_set_apply_timeout(&dial, 4000u);
@@ -265,10 +275,10 @@ static void test_failure_timeout_and_late_results(void)
     assert(dial.apply_timeout_ms == 4000u);
     assert(!zvp_mode_dial_tick(&dial, &backend, 2010u + ZVP_DIAL_TIMEOUT_MS, &fresh));
     assert(dial.phase == ZVP_DIAL_APPLYING);
-    camera.active = ZVP_DIAL_M;
+    camera.active = T_M;
     zvp_mode_dial_complete(&dial, &backend, &slow, true, 2010u + 3000u);
     assert(dial.phase == ZVP_DIAL_CONFIRMED);
-    camera.active = ZVP_DIAL_S;
+    camera.active = T_S;
 
     step(&dial, &backend, -1, 6000u);
     assert(zvp_mode_dial_confirm(&dial, &backend, 6030u, &fresh));
@@ -297,7 +307,7 @@ static void test_visible_layout_and_active_marker(void)
 
     zvp_mode_dial_set_context(&dial, ZVP_DIAL_CONTEXT_STILL, 1u);
     step(&dial, &backend, -1, 0u);
-    assert(dial.candidate == ZVP_DIAL_MEMORY_3);
+    assert(dial.candidate == T_3);
     assert(zvp_mode_dial_rotation(&dial, ZVP_DIAL_ANIMATION_MS) -
            zvp_mode_dial_rotation(&dial, 0u) == -2 * ZVP_DIAL_STEP_MDEG);
     assert(!zvp_mode_dial_layout(&dial, 0u, 0, 480, &layout));
@@ -309,19 +319,19 @@ static void test_visible_layout_and_active_marker(void)
         assert(layout.modes[mode].present); /* all eight detents, always */
         assert(layout.modes[mode].writable == (mode != ZVP_DIAL_AUTO));
     }
-    const zvp_mode_dial_mark_t *top = &layout.modes[ZVP_DIAL_MEMORY_3];
+    const zvp_mode_dial_mark_t *top = &layout.modes[T_3];
     assert(top->selected && !top->active);
     assert(top->label.x == layout.center.x && top->label.y < layout.center.y);
     assert(top->marker.y > top->label.y);
     /* The unavailable AUTO still occupies its physical position left of the pointer. */
-    assert(layout.modes[ZVP_DIAL_MEMORY_2].label.x > layout.center.x);
+    assert(layout.modes[T_2].label.x > layout.center.x);
     assert(layout.modes[ZVP_DIAL_AUTO].label.x < layout.center.x);
     assert(!layout.modes[ZVP_DIAL_AUTO].selected);
-    assert(layout.modes[ZVP_DIAL_P].label.x < layout.center.x);
-    assert(layout.modes[ZVP_DIAL_P].active && !layout.modes[ZVP_DIAL_P].selected);
+    assert(layout.modes[T_P].label.x < layout.center.x);
+    assert(layout.modes[T_P].active && !layout.modes[T_P].selected);
     /* Opposite the pointer: S, four detents away. */
-    assert(layout.modes[ZVP_DIAL_S].label.x == layout.center.x);
-    assert(layout.modes[ZVP_DIAL_S].label.y > layout.center.y);
+    assert(layout.modes[T_S].label.x == layout.center.x);
+    assert(layout.modes[T_S].label.y > layout.center.y);
     zvp_mode_dial_cancel(&dial);
     assert(!zvp_mode_dial_layout(&dial, 200u, 640, 480, &layout));
 }
@@ -382,11 +392,11 @@ static void test_rapid_raw_input_direction_and_commit(void)
         }
     }
     assert(presses == 3u && releases == 3u);
-    assert(dial.actual == ZVP_DIAL_P && dial.candidate == ZVP_DIAL_A);
+    assert(dial.actual == T_P && dial.candidate == T_A);
     zvp_mode_dial_request_t request;
     assert(!zvp_mode_dial_tick(&dial, &backend, 50u + ZVP_DIAL_SETTLE_MS - 1u, &request));
     assert(zvp_mode_dial_tick(&dial, &backend, 50u + ZVP_DIAL_SETTLE_MS, &request));
-    assert(request.mode == ZVP_DIAL_A);
+    assert(request.mode == T_A);
     zvp_mode_dial_request_t duplicate;
     assert(!zvp_mode_dial_tick(&dial, &backend, 51u + ZVP_DIAL_SETTLE_MS, &duplicate));
 }
@@ -396,8 +406,8 @@ static void test_full_cycle_and_overlapping_releases(void)
     mock_camera_t camera = test_camera();
     const zvp_mode_dial_backend_t backend = { read_mode, &camera };
     static const zvp_mode_dial_mode_t cycle[] = {
-        ZVP_DIAL_A, ZVP_DIAL_S, ZVP_DIAL_M, ZVP_DIAL_MEMORY_1,
-        ZVP_DIAL_MEMORY_2, ZVP_DIAL_MEMORY_3, ZVP_DIAL_AUTO, ZVP_DIAL_P,
+        T_A, T_S, T_M, T_1,
+        T_2, T_3, ZVP_DIAL_AUTO, T_P,
     };
     zvp_mode_dial_request_t request;
     zvp_mode_dial_t dial;
@@ -434,11 +444,11 @@ static void test_eight_detents_and_long_hold(void)
     zvp_mode_dial_set_context(&dial, ZVP_DIAL_CONTEXT_STILL, 1u);
 
     assert(zvp_mode_dial_press(&dial, 1, &backend, 10u));
-    assert(dial.candidate == ZVP_DIAL_A && dial.detents == 1u);
+    assert(dial.candidate == T_A && dial.detents == 1u);
     uint64_t now = 10u + ZVP_DIAL_HOLD_MS;
     assert(!zvp_mode_dial_tick(&dial, &backend, now - 1u, &request));
     assert(dial.detents == 1u);
-    for (int mode = ZVP_DIAL_S; mode <= ZVP_DIAL_MEMORY_3; ++mode) {
+    for (int mode = (int)T_S; mode <= (int)T_3; ++mode) {
         assert(!zvp_mode_dial_tick(&dial, &backend, now, &request));
         assert(dial.candidate == (zvp_mode_dial_mode_t)mode);
         assert(zvp_mode_dial_rotation(&dial, now + ZVP_DIAL_ANIMATION_MS) -
@@ -447,31 +457,31 @@ static void test_eight_detents_and_long_hold(void)
     }
     zvp_mode_dial_release(&dial, 1, now - 1u);
     assert(!zvp_mode_dial_tick(&dial, &backend, now, &request));
-    assert(dial.candidate == ZVP_DIAL_MEMORY_3 && dial.detents == 6u);
+    assert(dial.candidate == T_3 && dial.detents == 6u);
     assert(!zvp_mode_dial_tick(&dial, &backend, now - 2u + ZVP_DIAL_SETTLE_MS, &request));
     assert(zvp_mode_dial_tick(&dial, &backend, now - 1u + ZVP_DIAL_SETTLE_MS, &request));
-    assert(request.mode == ZVP_DIAL_MEMORY_3);
-    camera.active = ZVP_DIAL_MEMORY_3;
+    assert(request.mode == T_3);
+    camera.active = T_3;
     now += ZVP_DIAL_SETTLE_MS;
     zvp_mode_dial_complete(&dial, &backend, &request, true, now);
-    assert(dial.actual == ZVP_DIAL_MEMORY_3 && dial.phase == ZVP_DIAL_CONFIRMED);
+    assert(dial.actual == T_3 && dial.phase == ZVP_DIAL_CONFIRMED);
 
     /* Clockwise from 3 skips AUTO, and reversing skips it in the other direction. */
     camera.writable = ZVP_DIAL_ALL_MODES & ~ZVP_DIAL_MODE_BIT(ZVP_DIAL_AUTO);
     step(&dial, &backend, 1, now + 5u);
-    assert(dial.candidate == ZVP_DIAL_P);
+    assert(dial.candidate == T_P);
     assert(zvp_mode_dial_rotation(&dial, now + 5u + ZVP_DIAL_ANIMATION_MS) -
            zvp_mode_dial_rotation(&dial, now + 5u) == 2 * ZVP_DIAL_STEP_MDEG);
     step(&dial, &backend, -1, now + 200u);
-    assert(dial.candidate == ZVP_DIAL_MEMORY_3);
+    assert(dial.candidate == T_3);
     zvp_mode_dial_cancel(&dial);
     now += 300u;
 
     assert(zvp_mode_dial_press(&dial, -1, &backend, now + 5u));
-    assert(dial.candidate == ZVP_DIAL_MEMORY_2);
+    assert(dial.candidate == T_2);
     now += 5u + ZVP_DIAL_HOLD_MS + 2000u;
     assert(!zvp_mode_dial_tick(&dial, &backend, now, &request));
-    assert(dial.candidate == ZVP_DIAL_MEMORY_1 && dial.detents == 10u);
+    assert(dial.candidate == T_1 && dial.detents == 10u);
     assert(zvp_mode_dial_rotation(&dial, now + ZVP_DIAL_ANIMATION_MS) -
            zvp_mode_dial_rotation(&dial, now) == -ZVP_DIAL_STEP_MDEG);
     zvp_mode_dial_set_context(&dial, ZVP_DIAL_CONTEXT_NONE, 2u);
@@ -539,7 +549,7 @@ static void test_binary_rocker_moves_at_fixed_speed_until_release(void)
         assert(zvp_mode_dial_rotation(&dial, release_ms) == angle);
         assert(!zvp_mode_dial_tick(&dial, &backend, release_ms + ZVP_DIAL_SETTLE_MS - 1u, &request));
         assert(zvp_mode_dial_tick(&dial, &backend, release_ms + ZVP_DIAL_SETTLE_MS, &request));
-        assert(request.mode == dial.candidate && request.mode != ZVP_DIAL_P);
+        assert(request.mode == dial.candidate && request.mode != T_P);
     }
 }
 
@@ -557,7 +567,7 @@ static void test_short_binary_rocker_release_returns_to_origin(void)
     int32_t angle = zvp_mode_dial_rotation(&dial, 80u);
     assert(angle < 0 && angle > -ZVP_DIAL_STEP_MDEG / 2);
     zvp_mode_dial_release(&dial, -1, 80u);
-    assert(dial.snapping && dial.candidate == ZVP_DIAL_P);
+    assert(dial.snapping && dial.candidate == T_P);
     assert(zvp_mode_dial_rotation(&dial, 80u) == angle);
     assert(zvp_mode_dial_rotation(&dial, 80u + dial.animation_ms) == 0);
     assert(!zvp_mode_dial_tick(&dial, &backend, 80u + ZVP_DIAL_SETTLE_MS, &request));
@@ -587,7 +597,7 @@ static void test_rocker_reversal_during_snap(void)
         assert(dial.position_mdeg == at_grab - direction * 27000);
         zvp_mode_dial_release(&dial, -direction, 720u);
         assert(dial.rotation_from_mdeg == at_grab - direction * 27000);
-        assert(dial.candidate == ZVP_DIAL_P);
+        assert(dial.candidate == T_P);
         assert(!zvp_mode_dial_tick(&dial, &backend, 350u + ZVP_DIAL_SETTLE_MS, &request));
         assert(dial.phase == ZVP_DIAL_SELECTING);
         assert(!zvp_mode_dial_tick(&dial, &backend, 720u + ZVP_DIAL_SETTLE_MS, &request));
@@ -620,7 +630,7 @@ static void test_binary_rocker_snaps_to_last_pose_before_release(void)
         uint64_t released_at = later_frame_is_visible ? 395u : 385u;
         zvp_mode_dial_release(&dial, 1, released_at);
         assert(dial.rotation_from_mdeg == (later_frame_is_visible ? later_angle : early_angle));
-        assert(dial.candidate == (later_frame_is_visible ? ZVP_DIAL_A : ZVP_DIAL_P));
+        assert(dial.candidate == (later_frame_is_visible ? T_A : T_P));
         assert(zvp_mode_dial_tick(&dial, &backend, released_at + ZVP_DIAL_SETTLE_MS, &request) ==
                (later_frame_is_visible != 0));
     }
@@ -641,13 +651,13 @@ static void test_halfway_and_skipped_stop(void)
         int32_t end_angle;
         bool skip_auto;
     } cases[] = {
-        { 1, 22050, ZVP_DIAL_P, 0, false },
-        { 1, 22500, ZVP_DIAL_P, 0, false },
-        { 1, 22950, ZVP_DIAL_A, 45000, false },
-        {-1, 22500, ZVP_DIAL_P, 0, false },
+        { 1, 22050, T_P, 0, false },
+        { 1, 22500, T_P, 0, false },
+        { 1, 22950, T_A, 45000, false },
+        {-1, 22500, T_P, 0, false },
         {-1, 22950, ZVP_DIAL_AUTO, -45000, false },
-        {-1, 45000, ZVP_DIAL_P, 0, true },
-        {-1, 45900, ZVP_DIAL_MEMORY_3, -90000, true },
+        {-1, 45000, T_P, 0, true },
+        {-1, 45900, T_3, -90000, true },
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
         camera.writable = ZVP_DIAL_ALL_MODES;
@@ -672,7 +682,7 @@ static void test_halfway_and_skipped_stop(void)
         }
         assert(!zvp_mode_dial_tick(&dial, &backend, 100u + ZVP_DIAL_SETTLE_MS - 1u, &request));
         bool wrote = zvp_mode_dial_tick(&dial, &backend, 100u + ZVP_DIAL_SETTLE_MS, &request);
-        assert(wrote == (cases[i].stop != ZVP_DIAL_P));
+        assert(wrote == (cases[i].stop != T_P));
         if (wrote) {
             assert(request.mode == cases[i].stop);
             zvp_mode_dial_complete(&dial, &backend, &request, false, 701u);
@@ -694,7 +704,7 @@ static void test_confirm_while_lever_is_moving(void)
     int32_t angle = zvp_mode_dial_rotation(&dial, 100u);
     assert(angle > 22500 && angle < 45000);
     assert(zvp_mode_dial_confirm(&dial, &backend, 100u, &request));
-    assert(request.mode == ZVP_DIAL_A && !dial.moving);
+    assert(request.mode == T_A && !dial.moving);
     assert(zvp_mode_dial_rotation(&dial, 100u) == angle);
     zvp_mode_dial_release(&dial, 1, 125u);
     assert(!zvp_mode_dial_tick(&dial, &backend, 800u, &request));

@@ -22,31 +22,25 @@
 #define ZVP_DIAL_REJECT_MS 900u
 
 /* The eight physical detents, in clockwise order. The dial always shows all of them,
- * 45 degrees apart: P -> A -> S -> M -> 1 -> 2 -> 3 -> AUTO -> P. */
+ * 45 degrees apart: A -> M -> 1 -> M1 -> M2 -> M3 -> M4 -> AUTO -> A. P and S are
+ * left to the stock menu. */
 typedef enum {
-    ZVP_DIAL_P = 0,
-    ZVP_DIAL_A,
-    ZVP_DIAL_S,
+    ZVP_DIAL_A = 0,
     ZVP_DIAL_M,
-    ZVP_DIAL_MEMORY_1, /* labelled 1/2/3; M and Picture Profile shortcuts */
-    ZVP_DIAL_MEMORY_2,
-    ZVP_DIAL_MEMORY_3,
+    ZVP_DIAL_RECALL, /* memory recall: the in-camera slot, then M1..M4 on the card */
+    ZVP_DIAL_RECALL_LAST = ZVP_DIAL_RECALL + 4,
     ZVP_DIAL_AUTO,
     ZVP_DIAL_MODE_COUNT,
     ZVP_DIAL_MODE_UNKNOWN = ZVP_DIAL_MODE_COUNT,
 } zvp_mode_dial_mode_t;
 
 #define ZVP_DIAL_MODE_BIT(mode) (1u << (unsigned)(mode))
-#define ZVP_DIAL_PASM_MODES ((1u << ZVP_DIAL_MEMORY_1) - 1u)
-#define ZVP_DIAL_MOVIE_MODES (ZVP_DIAL_MODE_BIT(ZVP_DIAL_MEMORY_1) | \
-                              ZVP_DIAL_MODE_BIT(ZVP_DIAL_MEMORY_2) | \
-                              ZVP_DIAL_MODE_BIT(ZVP_DIAL_MEMORY_3))
 #define ZVP_DIAL_ALL_MODES ((1u << ZVP_DIAL_MODE_COUNT) - 1u)
 #define ZVP_DIAL_STEP_MDEG (360000 / ZVP_DIAL_MODE_COUNT)
 
 /* Picture Profile strip shown with a center-key session: OFF, PP1..PP10.
- * A detent either keeps the strip's PP (P/A/S/M), fixes one (1/2/3), or
- * cannot take one (AUTO). */
+ * A detent either keeps the strip's PP (A/M), fixes one (a preset scene), or
+ * cannot take one (memory recall, AUTO). */
 #define ZVP_DIAL_PP_UNSET (-1)
 #define ZVP_DIAL_PP_TOP 10
 #define ZVP_DIAL_PP_ALL ((1u << (ZVP_DIAL_PP_TOP + 1)) - 1u)
@@ -84,7 +78,7 @@ typedef struct {
     int8_t pp;                   /* camera PP 0..10 (0 = off) when pp_known */
     uint16_t pp_writable;        /* bit n: PPn can be applied; 0 = strip is read-only */
     uint8_t pp_modes;            /* detents that keep the PP chosen on the strip */
-    uint8_t preset_modes;        /* detents that fix a PP (1/2/3) */
+    uint8_t preset_modes;        /* detents that fix a PP */
     int8_t preset_pp[ZVP_DIAL_MODE_COUNT]; /* that PP, for detents in preset_modes */
 } zvp_mode_dial_reading_t;
 
@@ -124,6 +118,7 @@ typedef struct {
     bool moving;
     bool snapping;
     bool wheel; /* explicitly opened with the center key, never auto-apply */
+    bool wheel_turned; /* and the disc has been turned since */
     bool released;
     uint32_t detents;
     uint32_t apply_timeout_ms;

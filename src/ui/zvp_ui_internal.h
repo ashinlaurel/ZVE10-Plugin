@@ -225,6 +225,7 @@ void      zvp_ui_safety_subpage_build(zvp_ui_t *ui, lv_obj_t *parent,
                                       void (*on_exit)(zvp_ui_t *ui));
 void      zvp_ui_safety_subpage_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt);
 lv_obj_t *zvp_ui_safety_subpage_initial_focus(void);
+const char *zvp_ui_ev_meter_mode_label(zvp_ev_meter_mode_t mode);
 bool      zvp_ui_safety_subpage_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act_mask);
 void      zvp_ui_safety_format_summary(const zvp_runtime_t *rt, char *buf, size_t cap,
                                        bool *out_active);
@@ -345,6 +346,10 @@ void zvp_ui_quick_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);
 void zvp_ui_quick_refresh(zvp_ui_t *ui, zvp_runtime_t *rt);
 bool zvp_ui_quick_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act);
 void zvp_ui_quick_tick(zvp_runtime_t *rt);
+/* The sharing screen of the panel is showing. */
+bool zvp_ui_quick_share_open(void);
+/* Sharing screens: turn the screen off now (overlay_share_dark.c). */
+void zvp_ui_share_dark_now(void);
 void zvp_ui_lut_trigger_preview_slot(zvp_runtime_t *rt, uint32_t sel,
                                      bool flush_now, const char *src);
 #endif
@@ -355,6 +360,11 @@ void zvp_ui_overlay_pb_focus_sync(zvp_ui_t *ui, bool show, int x, int y, int w, 
 #endif
 
 /* 右上角温度浮窗（机身/电池）及左下角滤镜名浮窗，极简无边框按需重绘 */
+void zvp_ui_overlay_status_mark_dirty(void);
+#if ZVP_FEAT_SAFETY_SHUTTER
+void zvp_ui_overlay_ev_meter_build(zvp_ui_t *ui, lv_obj_t *scr);
+void zvp_ui_overlay_ev_meter_sync(zvp_ui_t *ui, bool show, const zvp_runtime_t *rt);
+#endif
 void zvp_ui_overlay_status_build(zvp_ui_t *ui, lv_obj_t *scr);
 void zvp_ui_overlay_status_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt);
 void zvp_ui_overlay_status_sync(zvp_ui_t *ui, bool show, const zvp_runtime_t *rt);

@@ -1128,7 +1128,7 @@ static void imaging_build(zvp_ui_t *ui, lv_obj_t *page)
         lv_obj_add_event_cb(s_img.card_flog, on_flog_card_clicked, LV_EVENT_CLICKED, NULL);
 
         lv_obj_t *lt_fg = zvp_ui_make_label(s_img.card_flog,
-                                            ZVP_TR("滤镜记录", "Filter Record", "Nhật ký lọc", "フィルタ記録", "บันทึกฟิลเตอร์", "Catatan Filter"),
+                                            ZVP_TR("滤镜记录", "Filter Names", "Nhật ký lọc", "フィルタ記録", "บันทึกฟิลเตอร์", "Catatan Filter"),
                                             &zvp_font_zh20, ZVP_COLOR_WHITE);
         lv_obj_set_pos(lt_fg, pad_x, title_y);
         lv_obj_set_width(lt_fg, title_w);
@@ -1512,7 +1512,7 @@ static void imaging_refresh(zvp_ui_t *ui, const zvp_runtime_t *rt)
         if (!fg_on) {
             snprintf(fg_sum, sizeof(fg_sum), "%s",
                      ZVP_TR("已关闭 · 拍照暂停记录",
-                            "Disabled · Paused",
+                            "Off: no filter name in playback",
                             "Đã tắt nhật ký lọc",
                             "無効 · 静止画記録を停止中",
                             "ปิดอยู่ · หยุดบันทึก", "Mati · Dijeda"));

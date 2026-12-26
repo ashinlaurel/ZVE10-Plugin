@@ -28,7 +28,7 @@ DIGITS = "0123456789"
 # name, pixel size, weight, characters. Sizes follow the stock HUD at 640x480:
 # 22 px capitals as in "Tv", 15 px for values, 10 px for captions.
 FONTS = (
-    ("zvp_dial_label", 30, 700, "PASM123"),
+    ("zvp_dial_label", 30, 700, "AM1234"),
     ("zvp_dial_value", 21, 700, "AUTOFP" + DIGITS + " -"),  # AUTO, OFF, PP1..PP10
     ("zvp_dial_caption", 14, 600, UPPER + DIGITS + " /-"),
 )

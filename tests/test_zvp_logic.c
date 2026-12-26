@@ -22,6 +22,7 @@
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
 #include "zvp_safety_shutter.h"
+#include "zvp_ev_meter.h"
 #endif
 #if ZVP_FEAT_FOCUS_BRACKET
 #include "zvp_focus_bracket.h"
@@ -6729,6 +6730,94 @@ static int mock_safety_read_lens(uint32_t *out_focal_x10, bool *out_has_electron
     return 0;
 }
 
+static void test_ev_meter(void)
+{
+    zvp_ev_meter_t m;
+    zvp_ev_meter_init(&m);
+    assert(m.mode == ZVP_EV_METER_AUTO && !m.visible);
+    zvp_safety_still_stat_t st;
+    memset(&st, 0, sizeof(st));
+    st.last_exp = 1u;
+    st.last_slow_tv = 0x16A5u;
+    uint64_t t = 5000u;
+#define EV_FEED(g, n) do { for (int k_ = 0; k_ < (n); ++k_) { st.ev_gap = (int16_t)(g); st.still_hits++; \
+        t += ZVP_EV_METER_POLL_MS; (void)zvp_ev_meter_update(&m, &st, true, 0x16A5u, t); } } while (0)
+    char b[16];
+    EV_FEED(0, 6);
+    assert(!m.visible);
+    EV_FEED(-435, 8); /* -1.7 stops */
+    zvp_ev_meter_format(m.thirds, b, sizeof(b));
+    assert(m.visible && m.thirds == -5 && m.why == ZVP_EV_WHY_HELD && strcmp(b, "-1.7") == 0);
+    /* On the border between two steps the number stays. */
+    for (int i = 0; i < 40; ++i) {
+        st.ev_gap = (int16_t)((i & 1) ? -478 : -460);
+        st.still_hits++;
+        t += ZVP_EV_METER_POLL_MS;
+        assert(!zvp_ev_meter_update(&m, &st, true, 0x16A5u, t));
+    }
+    /* The limit is not ours, or not in force: plain "too dark". */
+    st.last_slow_tv = 0x0u;
+    EV_FEED(-435, 2);
+    assert(m.why == ZVP_EV_WHY_DARK);
+    EV_FEED(700, 12);
+    zvp_ev_meter_format(m.thirds, b, sizeof(b));
+    assert(m.why == ZVP_EV_WHY_BRIGHT && strcmp(b, "+2.7") == 0);
+    st.last_exp = 3u;
+    st.last_iso = 0x20u;
+    EV_FEED(700, 2);
+    assert(m.why == ZVP_EV_WHY_OVER);
+    EV_FEED(0, 20);
+    assert(!m.visible && m.thirds == 0);
+    /* Always: also when all is well, but not in movies and not when nothing is measured. */
+    m.mode = ZVP_EV_METER_ALWAYS;
+    EV_FEED(0, 1);
+    assert(m.visible && m.why == ZVP_EV_WHY_OK);
+    t += ZVP_EV_METER_STALE_MS - 1u;
+    assert(!zvp_ev_meter_update(&m, &st, true, 0x16A5u, t) && m.visible);
+    t += 1u;
+    assert(zvp_ev_meter_update(&m, &st, true, 0x16A5u, t) && !m.visible);
+    EV_FEED(0, 1);
+    assert(m.visible);
+    st.last_mode = 1u;
+    EV_FEED(-900, 1);
+    assert(!m.visible);
+    st.last_mode = 0u;
+    EV_FEED(0, 1);
+    assert(m.visible && zvp_ev_meter_update(&m, NULL, true, 0u, t) && !m.visible);
+    /* Back on the screen a counter that stands still is not a measurement. */
+    assert(!zvp_ev_meter_update(&m, &st, true, 0u, t + 200u) && !m.visible);
+    m.mode = ZVP_EV_METER_OFF;
+    EV_FEED(-900, 5);
+    assert(!m.visible);
+    zvp_ev_meter_format(0, b, sizeof(b));
+    assert(strcmp(b, "0.0") == 0);
+    zvp_ev_meter_format(-1, b, sizeof(b));
+    assert(strcmp(b, "-0.3") == 0);
+#undef EV_FEED
+
+    /* The meter alone brings the hook in, and touches nothing of the exposure. */
+    mock_safety_reset();
+    zvp_safety_platform_ops_t ops = {
+        .phys_read = mock_safety_phys_read,
+        .phys_write = mock_safety_phys_write,
+        .read_lens_focal = mock_safety_read_lens,
+        .log_msg = mock_safety_log
+    };
+    zvp_safety_shutter_ctx_t ctx;
+    zvp_safety_init(&ctx, &ops);
+    assert(zvp_safety_read_stat(&ctx, &st) < 0);
+    ctx.meter = true;
+    assert(zvp_safety_apply(&ctx) == 0 && ctx.hooks_installed);
+    assert(ctx.active_flags == ZVP_SAFETY_FLAG_METER && strncmp(ctx.status_msg, "S:", 2u) != 0);
+    assert(zvp_safety_read_stat(&ctx, &st) == 0);
+    ctx.preset = ZVP_SAFETY_PRESET_STEADY;
+    assert(zvp_safety_apply(&ctx) == 0);
+    assert(ctx.active_flags == (ZVP_SAFETY_FLAG_METER | ZVP_SAFETY_FLAG_STILL_ACT | ZVP_SAFETY_FLAG_HARD));
+    ctx.preset = ZVP_SAFETY_PRESET_OFF;
+    ctx.meter = false;
+    assert(zvp_safety_apply(&ctx) == 0 && ctx.active_flags == 0u);
+}
+
 static void test_safety_shutter_logic(void)
 {
     /* 1. APEX Tv 验证：与 av-cam 0x63B94564 (1s == 0x1000) 精确对齐 */
@@ -6797,8 +6886,8 @@ static void test_safety_shutter_logic(void)
     /* 验证 SHM 启用写序：先写全部 7 个数据/magic 字，最后一笔才写 flags (+0x04) */
     assert(g_mock_safety.shm_write_cnt == 8u);
     assert(g_mock_safety.shm_write_addrs[7] == ZVP_SAFETY_SHM_PA + 4u);
-    assert(g_mock_safety.shm_write_vals[7] == ZVP_SAFETY_FLAG_STILL_ACT);
-    /* 验证首次装 Stub 前遥测行已被清零，且 128B Still Stub 全部落盘 */
+    assert(g_mock_safety.shm_write_vals[7] == (ZVP_SAFETY_FLAG_STILL_ACT | ZVP_SAFETY_FLAG_HARD));
+    /* 验证首次装 Stub 前遥测行已被清零，且 Still Stub 全部落盘 */
     for (size_t i = 0u; i < 32u; i++) {
         assert(g_mock_safety.still_stat_buf[i] == 0u);
     }
@@ -6807,10 +6896,12 @@ static void test_safety_shutter_logic(void)
     assert(g_mock_safety.code_buf[0x002u] == 0x0Cu && g_mock_safety.code_buf[0x003u] == 0x46u);
     assert(g_mock_safety.code_buf[0x016u] == 0xD4u && g_mock_safety.code_buf[0x017u] == 0xF8u &&
            g_mock_safety.code_buf[0x018u] == 0xE0u && g_mock_safety.code_buf[0x019u] == 0x32u); /* ldr.w r3, [r4, #0x2e0] */
-    assert(g_mock_safety.code_buf[0x026u] == 0x10u && g_mock_safety.code_buf[0x027u] == 0xD9u); /* bls skip_override */
-    assert(g_mock_safety.code_buf[124u] == 0x53u && g_mock_safety.code_buf[125u] == 0x53u &&
-           g_mock_safety.code_buf[126u] == 0x56u && g_mock_safety.code_buf[127u] == 0x5Au);
-    assert(g_mock_safety.code_buf[128u] == 0u);
+    assert(g_mock_safety.code_buf[0x026u] == 0x20u && g_mock_safety.code_buf[0x027u] == 0xD9u); /* bls skip_override */
+    assert(g_mock_safety.code_buf[0x066u] == 0xA4u && g_mock_safety.code_buf[0x067u] == 0xF8u &&
+           g_mock_safety.code_buf[0x068u] == 0xBCu && g_mock_safety.code_buf[0x069u] == 0x14u); /* strh.w r1, [r4, #0x4bc] */
+    assert(g_mock_safety.code_buf[204u] == 0x53u && g_mock_safety.code_buf[205u] == 0x53u &&
+           g_mock_safety.code_buf[206u] == 0x56u && g_mock_safety.code_buf[207u] == 0x5Au);
+    assert(g_mock_safety.code_buf[208u] == 0u);
     /* 验证非对齐 PA 0x03BC9572 的 4B RMW 未破坏相邻字节 */
     assert(g_mock_safety.still_win[0] == 0xAAu && g_mock_safety.still_win[1] == 0xBBu);
     assert(g_mock_safety.still_win[6] == 0xCCu && g_mock_safety.still_win[7] == 0xDDu);
@@ -6840,6 +6931,17 @@ static void test_safety_shutter_logic(void)
     assert(zvp_safety_apply(&ctx) == 0);
     assert(ctx.eff_still_denom == 19u);
     ctx.mult_idx = 2u; /* 恢复标准 1.0x */
+
+    /* 4b. Never Slower (A): on by default, one flag, survives a lens change, no code rewrite */
+    assert(ctx.hard_limit && ctx.active_flags == (ZVP_SAFETY_FLAG_STILL_ACT | ZVP_SAFETY_FLAG_HARD));
+    ctx.hard_limit = false;
+    assert(zvp_safety_apply(&ctx) == 0 && ctx.active_flags == ZVP_SAFETY_FLAG_STILL_ACT);
+    ctx.manual_focal_idx++;
+    assert(zvp_safety_poll_lens(&ctx) && ctx.active_flags == ZVP_SAFETY_FLAG_STILL_ACT);
+    ctx.manual_focal_idx--;
+    ctx.hard_limit = true;
+    assert(zvp_safety_apply(&ctx) == 0);
+    assert(ctx.active_flags == (ZVP_SAFETY_FLAG_STILL_ACT | ZVP_SAFETY_FLAG_HARD));
 
     /* 5. 预设循环到 1/4000s 与完整安全卸载 */
     ctx.action_speed_idx = (uint8_t)(zvp_safety_speed_count() - 1u); /* 1/4000 */
@@ -6873,6 +6975,16 @@ static void test_safety_shutter_logic(void)
                ctx.last_still_r0 == 2u && ctx.last_still_r1 == 2u && ctx.last_still_mode == 0u &&
                ctx.last_still_orig_tv == 0x1600u && ctx.last_still_out_tv == 0x1C00u);
         assert(g_mock_safety.log_calls == logs_before + 1u);
+
+        /* Reaching A mode with the limit in force is worth one line */
+        sstat.last_exp = 1u;
+        sstat.last_slow_tv = 0x1C00u;
+        memcpy(g_mock_safety.still_stat_buf, &sstat, sizeof(sstat));
+        (void)zvp_safety_poll_lens(&ctx);
+        assert(ctx.last_still_exp == 1u && ctx.last_still_slow_tv == 0x1C00u);
+        assert(strstr(g_mock_safety.last_log, "exp=1 iso=0x0 slowest=0x1C00"));
+        assert(g_mock_safety.log_calls == logs_before + 2u);
+        logs_before++;
 
         /* 仅 hits 递增，其余字段和 flags 不变 -> 绝对不写日志（修复每 250ms 刷盘） */
         sstat.still_hits = 25u;
@@ -12890,6 +13002,7 @@ int main(void)
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
     test_safety_shutter_logic();
+    test_ev_meter();
 #endif
 #if ZVP_FEAT_FOCUS_BRACKET
     test_focus_bracketing_logic();

@@ -804,6 +804,9 @@ void zvp_runtime_save_prefs(void)
     cfg.safety_unused_movie_en = 0u;
     cfg.safety_unused_movie_idx = 0u;
     cfg.safety_hotkey = (uint8_t)g_rt.safety.hotkey;
+    cfg.safety_reserved[0] = g_rt.safety.hard_limit ? 0u : 1u; /* 0 in older files = on */
+    cfg.safety_reserved[1] = g_rt.ev_meter.mode == ZVP_EV_METER_OFF      ? 1u
+                             : g_rt.ev_meter.mode == ZVP_EV_METER_ALWAYS ? 2u : 0u; /* older files = auto */
 #endif
 #if ZVP_FEAT_FOCUS_BRACKET
     cfg.fb_shot_count = g_rt.fb.cfg.shot_count;
@@ -977,6 +980,17 @@ static bool mode_dial_resolve_category(const zvp_shoot_state_t *ss,
 static bool mode_dial_read_raw(void *user, int32_t *out_raw)
 {
     (void)user;
+    if (g_rt.mode_dial_leave_raw == 0) {
+        zvp_shoot_state_t rs = {0};
+        zvp_bridge_read_shoot_state(&rs);
+        uint8_t cat = ZVP_DIAL_CATEGORY_UNKNOWN;
+        int slot = mode_dial_resolve_category(&rs, &cat, NULL, NULL, NULL)
+                       ? zvp_bridge_recall_active(cat) : -1;
+        if (slot >= 0) {
+            *out_raw = ZVP_EXP_CODE_RECALL + slot;
+            return true;
+        }
+    }
     if (!zvp_bridge_exp_mode_read(out_raw)) {
         return false;
     }
@@ -1020,11 +1034,24 @@ static bool mode_dial_apply_raw(void *user, int32_t raw)
         }
         return rc >= 0;
     }
-    /* 离开 iAuto（或离开途中改选）：经原厂提交回到 P/A/S/M，由
+    if (raw >= ZVP_EXP_CODE_RECALL && raw < ZVP_EXP_CODE_RECALL + ZVP_DIAL_RECALL_COUNT) {
+        if (!bk_ok || mismatch) {
+            return false;
+        }
+        bool done = zvp_bridge_recall_apply(category, (unsigned)(raw - ZVP_EXP_CODE_RECALL));
+        if (done) {
+            g_rt.mode_dial_commit_raw = 0;
+            g_rt.mode_dial_leave_raw = 0;
+        }
+        return done;
+    }
+    /* Memory recall is left the same way as iAuto: by the stock Shoot Mode item.
+     * 离开 iAuto（或离开途中改选）：经原厂提交回到 P/A/S/M，由
      * mode_dial_leave_iauto_step 等 getter 到位（见 ZVP_DIAL_LEAVE_FIRST_MS） */
     bool iauto = false;
     if ((g_rt.mode_dial_leave_raw != 0 && g_rt.mode_dial_leave_category == category) ||
-        (zvp_bridge_shoot_iauto_read(category, &iauto) && iauto)) {
+        (zvp_bridge_shoot_iauto_read(category, &iauto) && iauto) ||
+        zvp_bridge_recall_active(category) >= 0) {
         int32_t from = 0;
         if (!zvp_bridge_exp_mode_read(&from)) {
             from = 0;
@@ -1115,6 +1142,12 @@ static void mode_dial_leave_iauto_step(uint64_t now, const zvp_mode_dial_env_t *
     zvp_logf("[mode_dial] leave iauto setter raw=%d try=%u ok=%d readback %d -> %d at=%llums",
              (int)raw, (unsigned)g_rt.mode_dial_leave_tries, ok ? 1 : 0, (int)before, (int)after,
              (unsigned long long)elapsed);
+}
+
+static bool mode_dial_recall_ready(void *user, uint8_t category, unsigned slot)
+{
+    (void)user;
+    return zvp_bridge_recall_ready(category, slot);
 }
 
 static bool mode_dial_read_category(void *user, uint8_t *out_category)
@@ -1556,6 +1589,10 @@ static void load_prefs_and_apply(void)
             g_rt.safety.mult_idx = cfg.safety_mult_idx;
         }
         g_rt.safety.crop_15x = (cfg.safety_crop_15x != 0u);
+        g_rt.safety.hard_limit = (cfg.safety_reserved[0] != 1u);
+        g_rt.ev_meter.mode = cfg.safety_reserved[1] == 1u   ? ZVP_EV_METER_OFF
+                             : cfg.safety_reserved[1] == 2u ? ZVP_EV_METER_ALWAYS : ZVP_EV_METER_AUTO;
+        g_rt.safety.meter = g_rt.ev_meter.mode != ZVP_EV_METER_OFF;
         /* 已取消安全快门独立物理快捷键，恢复配置时强制清空并仅通过菜单或拨杆控制 */
         g_rt.safety.hotkey = ZVP_SAFETY_HK_OFF;
         zvp_input_set_safety_hotkey(&g_rt.input, 0u);
@@ -1944,6 +1981,7 @@ static void ensure_boot_evaluated_ui_thread(uint64_t now)
         static const zvp_mode_dial_driver_ops_t k_dial_ops = {
             .read_raw = mode_dial_read_raw,
             .apply_raw = mode_dial_apply_raw,
+            .recall_ready = mode_dial_recall_ready,
             .read_pp = mode_dial_read_pp,
             .apply_pp = mode_dial_apply_pp,
             .read_category = mode_dial_read_category,
@@ -2830,6 +2868,9 @@ static void runtime_on_animate_at(uint64_t now)
 #if ZVP_FEAT_LUT
     zvp_ui_overlay_lut_drawer_tick(&g_rt, now);
 #endif
+#if ZVP_FEAT_FILE_SHARE
+    zvp_ui_share_dark_tick(&g_rt, now);
+#endif
     if (mod_ui_refresh && g_rt.ui.built) {
         zvp_ui_refresh(&g_rt.ui);
     }
@@ -2899,8 +2940,13 @@ static void runtime_on_animate_at(uint64_t now)
 #else
     bool lut_badge_overlay_active = false;
 #endif
+#if ZVP_FEAT_SAFETY_SHUTTER
+    bool ev_overlay_active = zvp_runtime_ev_meter_shown(&g_rt);
+#else
+    bool ev_overlay_active = false;
+#endif
     bool status_overlay_active = temp_overlay_active || awbl_overlay_active ||
-                                 lut_badge_overlay_active;
+                                 lut_badge_overlay_active || ev_overlay_active;
     bool any_display_active = overlay_active || status_overlay_active || pose_overlay_active;
 #if ZVP_FEAT_ASPECT
     bool aspect_active = zvp_aspect_should_display(&g_rt.aspect, g_rt.input.menu_visible);
@@ -3533,12 +3579,50 @@ static bool is_native_ui_open_fast(void)
     return probe_native_ui_open_mask_fast() != 0u;
 }
 
+#if ZVP_FEAT_FILE_SHARE
+/* Input threads. While sharing keeps the screen off, a press only brings it back:
+ * the press and its release go neither to the plugin nor to the camera. */
+static bool share_dark_eats(uint32_t key, bool press)
+{
+    static volatile uint32_t s_eaten;
+    const uint32_t base = key & 0xFFFFFFF0u;
+    const bool touch = is_touch_event_id(key);
+    const bool dial = zvp_input_is_dial_keycode(base);
+    if (!touch && !dial && (key & 0xFFFF0000u) != 0x15010000u) {
+        return false; /* not something a finger did */
+    }
+    const uint32_t id = touch ? 0x11013000u : base;
+    if (press) {
+        __atomic_store_n(&g_rt.last_input_ms, zvp_monotonic_ms(), __ATOMIC_RELEASE);
+    }
+    const bool dark = __atomic_load_n(&g_rt.share_dark, __ATOMIC_ACQUIRE);
+    if (dark && press) {
+        __atomic_store_n(&g_rt.share_dark_wake, true, __ATOMIC_RELEASE);
+    }
+    if (is_power_event_id(base)) {
+        return false;
+    }
+    const bool held = __atomic_load_n(&s_eaten, __ATOMIC_ACQUIRE) == id;
+    if (press && dark && !dial) { /* a dial click has no release */
+        __atomic_store_n(&s_eaten, id, __ATOMIC_RELEASE);
+    } else if (!press && held) {
+        __atomic_store_n(&s_eaten, 0u, __ATOMIC_RELEASE);
+    }
+    return dark || held;
+}
+#endif
+
 /* 输入线程快路径：<10us，严禁磁盘 I/O、usleep、LVGL 或 libObj 调用 */
 static uint32_t dispatch_event_fast(const zvp_infra_input_event_t *ev, bool native_slide, bool servant)
 {
     if (!g_rt.plugin_active || !ev) {
         return ZVP_ACT_NONE;
     }
+#if ZVP_FEAT_FILE_SHARE
+    if (share_dark_eats(ev->w0, ev->w2 != 0u)) {
+        return ZVP_ACT_CONSUME_SYS;
+    }
+#endif
 
     if (is_touch_event(ev)) {
         /* libObj.so 0x11cb80 (callback_tp_raw) / 0x11e6ae 与实机坐标确认：
@@ -4289,6 +4373,17 @@ void *_ZN12InputService11createEventEmh(void *self, unsigned long ev_id, unsigne
     static long center_press_tid;
     uint32_t event = (uint32_t)ev_id;
     uint32_t base = event & 0xfffffff0u;
+#if ZVP_FEAT_FILE_SHARE
+    /* The centre button only comes this way: 2 = press, 4 = repeat, 1 = release. */
+    if (g_rt.plugin_active && base == ZVP_KEY_ENTER && share_dark_eats(event, (event & 15u) != 1u)) {
+        return NULL;
+    }
+    if (g_rt.plugin_active && __atomic_load_n(&g_rt.share_dark, __ATOMIC_ACQUIRE) &&
+        !is_power_event_id(base) &&
+        ((event & 0xFFFF0000u) == 0x15010000u || zvp_input_is_dial_keycode(base) || is_touch_event_id(event))) {
+        return NULL;
+    }
+#endif
 #if ZVP_FEAT_ZOOM_LEVER
     if (g_rt.plugin_active && base == ZVP_KEY_ENTER && flag == 4u) {
         if (__atomic_load_n(&replay_tid, __ATOMIC_ACQUIRE) == tid)

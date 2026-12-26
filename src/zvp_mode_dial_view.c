@@ -8,7 +8,7 @@
 #include "src/misc/lv_area_private.h"
 
 /* Roboto Condensed subsets with a halo font each (tools/gen_dial_font.py). */
-extern const lv_font_t zvp_dial_label, zvp_dial_label_halo;     /* P A S M 1 2 3 */
+extern const lv_font_t zvp_dial_label, zvp_dial_label_halo;     /* A M 1 2 3 4 */
 extern const lv_font_t zvp_dial_value, zvp_dial_value_halo;     /* AUTO, OFF, PP1..PP10 */
 extern const lv_font_t zvp_dial_caption, zvp_dial_caption_halo; /* hub captions */
 
@@ -29,9 +29,9 @@ enum {
     HUB_WIDTH = 2,
     MARGIN = 17,
 };
-static const char *const names[] = {"P", "A", "S", "M", "1", "2", "3", "AUTO"};
+static const char *const names[] = {"A", "M", "1", "M1", "M2", "M3", "M4", "AUTO"};
 static const char *const descriptions[] = {
-    "PROGRAM", "APERTURE", "SHUTTER", "MANUAL", "", "", "", "INTELLIGENT"
+    "APERTURE", "MANUAL", "IN CAMERA", "RECALL", "RECALL", "RECALL", "RECALL", "INTELLIGENT"
 };
 
 typedef struct {
@@ -55,7 +55,7 @@ static lv_area_t box(zvp_mode_dial_point_t c, int w, int h)
 /* Everything one detent draws: its text edge and, when selected, its tag. */
 static lv_area_t label_area(zvp_mode_dial_point_t c, unsigned mode)
 {
-    return mode == ZVP_DIAL_AUTO ? box(c, 33, 15) : box(c, 20, 19);
+    return mode == ZVP_DIAL_AUTO ? box(c, 33, 15) : box(c, mode > ZVP_DIAL_RECALL ? 30 : 20, 19);
 }
 
 static void rect(lv_layer_t *layer, lv_area_t a, int radius, uint32_t fill, lv_opa_t fill_opa,

@@ -199,6 +199,7 @@ typedef struct zvp_color_cal_ctx {
     bool     cfg_dirty;
     bool     has_hw_bright;
     bool     hw_bright_sync_pending;
+    bool             bright_hold; /* the level now set is temporary: do not take it over */
     uint8_t  bright_probe_tries;
     uint8_t  hw_bright_sync_target;
     uint8_t  hw_bright_sync_tries;

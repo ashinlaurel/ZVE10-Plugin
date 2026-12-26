@@ -282,7 +282,7 @@ if(ZVP_EFF_FEAT_PB_FOCUS)
     list(APPEND ZVP_LOGIC_SOURCES src/zvp_pb_focus.c)
 endif()
 if(ZVP_EFF_FEAT_SAFETY_SHUTTER)
-    list(APPEND ZVP_LOGIC_SOURCES src/zvp_safety_shutter.c)
+    list(APPEND ZVP_LOGIC_SOURCES src/zvp_safety_shutter.c src/zvp_ev_meter.c)
 endif()
 if(ZVP_EFF_FEAT_FOCUS_BRACKET)
     list(APPEND ZVP_LOGIC_SOURCES src/zvp_focus_bracket.c)
@@ -446,7 +446,7 @@ if(NOT ZVP_BUILD_HOST_TESTS)
         list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/overlay_pb_focus.c)
     endif()
     if(ZVP_EFF_FEAT_SAFETY_SHUTTER)
-        list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/page_safety.c)
+        list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/page_safety.c src/ui/overlay_ev_meter.c)
     endif()
     if(ZVP_EFF_FEAT_FOCUS_BRACKET)
         list(APPEND ZVP_UI_FEATURE_SOURCES src/ui/page_focus_bracket.c)
@@ -467,6 +467,7 @@ if(NOT ZVP_BUILD_HOST_TESTS)
             src/zvp_share_ftp.c
             src/zvp_share_plat.c
             src/ui/page_share.c
+            src/ui/overlay_share_dark.c
         )
     endif()
 

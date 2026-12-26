@@ -6,8 +6,8 @@
  * and the stock camera settings.
  *
  * The physical MODE button selects the category. In that category, the dial
- * applies exposure through ModelCamera and, for 1/2/3, Picture Profile through
- * the stock setting manager. Each requested value must match its readback.
+ * applies exposure through ModelCamera. 1 and M1..M4 are the camera's memory recall and
+ * the strip sets Picture Profile through the stock setting manager. Each requested value must match its readback.
  *
  * Threading: producers (input thread, InputService::createEvent) only push
  * timestamped events. zvp_mode_dial_driver_step() runs on the UI thread and is
@@ -35,6 +35,9 @@
  * AUTO as 1 and movie AUTO as 40 in backup 0x010708bf. The exposure model can
  * keep its previous value during the engine restart. S&Q skips this detent. */
 #define ZVP_EXP_CODE_IAUTO 0x101
+/* Plug-in codes for the camera's own memory recall: +0 = in-camera slot, +1..+4 = M1..M4. */
+#define ZVP_EXP_CODE_RECALL 0x201
+#define ZVP_DIAL_RECALL_COUNT 5
 
 bool zvp_mode_dial_mode_from_raw(int32_t raw, zvp_mode_dial_mode_t *out_mode);
 /* Plain exposure positions only. Numbered shortcuts use the scene table. */
@@ -57,7 +60,7 @@ typedef struct {
     int8_t picture_profile; /* ZVP_DIAL_PP_KEEP, ZVP_DIAL_PP_OFF or 1..10 */
 } zvp_mode_dial_scene_t;
 
-/* P/A/S/M/AUTO preserve PP. 1/2/3 select M plus PP Off/PP7/PP8. */
+/* A/M/AUTO preserve PP. The rest recall the in-camera slot and M1..M4. */
 void zvp_mode_dial_default_scenes(zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT]);
 
 typedef enum {
@@ -113,6 +116,8 @@ typedef struct {
     /* Exposure mode getter/setter: false when the model cannot be read or called. */
     bool (*read_raw)(void *user, int32_t *out_raw);
     bool (*apply_raw)(void *user, int32_t raw);
+    /* A recall slot can be used now: registered, and its card is in. NULL = never. */
+    bool (*recall_ready)(void *user, uint8_t category, unsigned slot);
     /* Picture profile: 0 = off, 1..10 = PP1..PP10. NULL when unavailable. */
     bool (*read_pp)(void *user, int *out_pp);
     bool (*apply_pp)(void *user, int pp);

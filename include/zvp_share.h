@@ -177,6 +177,7 @@ struct zvp_share_ctx {
 
     /* HTTP 实时传输遥测 */
     volatile uint32_t http_last_kbps;
+    volatile uint32_t http_requests; /* counts up: a phone is using the page */
     volatile uint32_t http_active_reqs;
     volatile uint64_t http_bytes_sent;
 

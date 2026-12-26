@@ -393,6 +393,16 @@ int zvp_mode_dial_pp_value(const zvp_mode_dial_t *dial)
     return dial->pp_user >= 0 ? dial->pp_user : dial->pp_actual;
 }
 
+/* Where a preset goes when another PP is chosen: the last detent that keeps one, M. */
+static zvp_mode_dial_mode_t pp_home(const zvp_mode_dial_t *dial)
+{
+    unsigned mode = ZVP_DIAL_MODE_COUNT;
+    while (mode-- > 0u) {
+        if (dial->pp_modes & ZVP_DIAL_MODE_BIT(mode)) return (zvp_mode_dial_mode_t)mode;
+    }
+    return ZVP_DIAL_MODE_UNKNOWN;
+}
+
 bool zvp_mode_dial_pp_enabled(const zvp_mode_dial_t *dial)
 {
     unsigned c = (unsigned)dial->candidate;
@@ -400,8 +410,9 @@ bool zvp_mode_dial_pp_enabled(const zvp_mode_dial_t *dial)
         return false;
     }
     if (dial->preset_pp[c] >= 0) {
-        /* A different PP turns 1/2/3 into plain M. */
-        return (dial->pp_modes & dial->writable & ZVP_DIAL_MODE_BIT(ZVP_DIAL_M)) != 0;
+        /* A different PP turns a preset into plain M. */
+        zvp_mode_dial_mode_t home = pp_home(dial);
+        return home != ZVP_DIAL_MODE_UNKNOWN && (dial->writable & ZVP_DIAL_MODE_BIT(home)) != 0;
     }
     return (dial->pp_modes & ZVP_DIAL_MODE_BIT(c)) != 0;
 }
@@ -445,6 +456,7 @@ bool zvp_mode_dial_open_wheel(zvp_mode_dial_t *dial,
         (dial->phase != ZVP_DIAL_HIDDEN && dial->phase != ZVP_DIAL_CONFIRMED) ||
         !begin_selection(dial, backend, now_ms)) return false;
     dial->wheel = true;
+    dial->wheel_turned = false;
     dial->phase_at_ms = now_ms;
     dial->pp_strip = true;
     dial->pp_user = ZVP_DIAL_PP_UNSET;
@@ -458,6 +470,7 @@ void zvp_mode_dial_wheel_steps(zvp_mode_dial_t *dial, int clicks, uint64_t now_m
 {
     if (!dial->wheel || dial->phase != ZVP_DIAL_SELECTING || !clicks ||
         clicks < -32 || clicks > 32) return;
+    dial->wheel_turned = true;
     int direction = clicks < 0 ? -1 : 1;
     while (clicks) {
         step_detent(dial, direction, now_ms);
@@ -493,7 +506,7 @@ void zvp_mode_dial_pp_steps(zvp_mode_dial_t *dial, int clicks, uint64_t now_ms)
     }
     dial->pp_user = (int8_t)next;
     if (dial->preset_pp[dial->candidate] >= 0) {
-        move_to_mode(dial, ZVP_DIAL_M, now_ms);
+        move_to_mode(dial, pp_home(dial), now_ms);
     }
     sync_pp(dial, now_ms);
 }
@@ -642,7 +655,7 @@ bool zvp_mode_dial_confirm(zvp_mode_dial_t *dial,
         hide(dial);
         return false;
     }
-    /* The strip's PP rides on P/A/S/M. 1/2/3 bring their own, AUTO takes none. */
+    /* The strip's PP rides on A/M. Presets bring their own, recall and AUTO take none. */
     int8_t pp = ZVP_DIAL_PP_UNSET;
     unsigned c = (unsigned)dial->candidate;
     if (dial->pp_strip && c < ZVP_DIAL_MODE_COUNT && dial->preset_pp[c] < 0 &&
@@ -650,7 +663,8 @@ bool zvp_mode_dial_confirm(zvp_mode_dial_t *dial,
         dial->pp_user != dial->pp_actual) {
         pp = dial->pp_user;
     }
-    if (dial->candidate == dial->actual && (dial->exact || dial->wheel) && pp < 0) {
+    if (dial->candidate == dial->actual &&
+        (dial->exact || (dial->wheel && !dial->wheel_turned)) && pp < 0) {
         if (was_moving) {
             stop_motion(dial);
             dial->released = true;

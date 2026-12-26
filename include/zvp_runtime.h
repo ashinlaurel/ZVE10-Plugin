@@ -15,6 +15,7 @@
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
 #include "zvp_safety_shutter.h"
+#include "zvp_ev_meter.h"
 #endif
 #if ZVP_FEAT_FOCUS_BRACKET
 #include "zvp_focus_bracket.h"
@@ -170,6 +171,10 @@ int zvp_bridge_shoot_pasm_commit(uint8_t category, int32_t raw);
 bool zvp_bridge_shoot_auto_available(void);
 bool zvp_bridge_shoot_iauto_read(uint8_t category, bool *out_iauto);
 int zvp_bridge_shoot_auto_commit(uint8_t category);
+/* Memory recall, slot 0..4 = in-camera, M1..M4. active: the slot in use, or -1. */
+bool zvp_bridge_recall_ready(uint8_t category, unsigned slot);
+int  zvp_bridge_recall_active(uint8_t category);
+bool zvp_bridge_recall_apply(uint8_t category, unsigned slot);
 bool zvp_bridge_shoot_category_read(uint8_t *out_category);
 /* 写入原厂拍摄类别备份 0x01071D27 (0=拍照 / 1=录像 / 2=S&Q)，用于模式键跳过 S&Q */
 int zvp_bridge_write_shoot_category(uint8_t raw_category);
@@ -467,6 +472,8 @@ typedef struct zvp_runtime {
 #endif
 #if ZVP_FEAT_SAFETY_SHUTTER
     zvp_safety_shutter_ctx_t safety;
+    zvp_ev_meter_t ev_meter;
+    uint64_t ev_meter_poll_ms;
     uint64_t last_safety_poll_ms;
     uint64_t safety_toast_until_ms;
 #endif
@@ -555,6 +562,12 @@ typedef struct zvp_runtime {
     volatile uint64_t power_resume_ms;
     /* 休眠/息屏唤醒静默窗口截止时刻：窗口内暂缓 LUT / 校色 / viewUnified2 预览与快门音热重构等调用 (Issue #152) */
     uint64_t wake_quiet_until_ms;
+#if ZVP_FEAT_FILE_SHARE
+    /* Screen off while sharing: the next press only sets share_dark_wake. */
+    volatile bool     share_dark;
+    volatile bool     share_dark_wake;
+    volatile uint64_t last_input_ms;
+#endif
     uint32_t handled_power_resume_seq;
     uint32_t handled_audio_resume_seq;
     bool     sound_resume_armed;
@@ -589,6 +602,10 @@ typedef struct zvp_runtime {
     zvp_ui_t ui;
 } zvp_runtime_t;
 
+#if ZVP_FEAT_FILE_SHARE
+void zvp_ui_share_dark_tick(zvp_runtime_t *rt, uint64_t now_ms);
+#endif
+
 #if ZVP_FEAT_LUT
 void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt);
 /* true: the drawer opens as the quick panel. Set it before opening. */
@@ -608,6 +625,12 @@ bool zvp_ui_pose_overlay_should_show(const zvp_ui_t *ui, const zvp_runtime_t *rt
 zvp_runtime_t *zvp_runtime_get(void);
 bool zvp_runtime_is_bypassed(void);
 bool zvp_runtime_is_power_quiescing(void);
+#if ZVP_FEAT_SAFETY_SHUTTER
+/* Exposure meter: sets the mode, installs or releases what it needs, saves nothing. */
+int  zvp_runtime_set_ev_meter(zvp_ev_meter_mode_t mode);
+/* May it be on screen now? (no menu, drawer, dial or playback) */
+bool zvp_runtime_ev_meter_shown(const zvp_runtime_t *rt);
+#endif
 void zvp_runtime_save_prefs(void);
 void zvp_runtime_reset_prefs(void);
 int  zvp_runtime_full_reset_cb(void *user_data);

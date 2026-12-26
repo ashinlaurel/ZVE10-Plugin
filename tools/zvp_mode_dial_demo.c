@@ -28,6 +28,7 @@ typedef struct {
     int32_t raw;
     int pp;
     bool recording;
+    bool no_card;
     /* in-flight stock operations */
     int32_t raw_target;
     int pp_target;
@@ -50,7 +51,7 @@ typedef struct {
 
 static const char *mode_name(zvp_mode_dial_mode_t mode)
 {
-    static const char *const names[] = {"P", "A", "S", "M", "1", "2", "3", "AUTO", "?"};
+    static const char *const names[] = {"A", "M", "1", "M1", "M2", "M3", "M4", "AUTO", "?"};
     return (unsigned)mode < ZVP_DIAL_MODE_COUNT ? names[mode] : names[ZVP_DIAL_MODE_UNKNOWN];
 }
 
@@ -121,6 +122,12 @@ static bool cam_read_category(void *user, uint8_t *out)
     return true;
 }
 
+static bool cam_recall_ready(void *user, uint8_t category, unsigned slot)
+{
+    (void)category;
+    return slot == 0u || !((mock_camera_t *)user)->no_card;
+}
+
 /* ---- Driver loop ---------------------------------------------------------- */
 
 static void driver_step(demo_t *demo, uint64_t now)
@@ -182,11 +189,13 @@ static void lever_stroke(demo_t *demo, int direction, uint64_t now)
 static void reset(demo_t *demo)
 {
     zvp_mode_dial_driver_ops_t ops = {
-        cam_read_raw, cam_apply_raw, cam_read_pp, cam_apply_pp,
-        cam_read_category, &demo->camera,
+        .read_raw = cam_read_raw, .apply_raw = cam_apply_raw,
+        .recall_ready = cam_recall_ready,
+        .read_pp = cam_read_pp, .apply_pp = cam_apply_pp,
+        .read_category = cam_read_category, .user = &demo->camera,
     };
     demo->camera = (mock_camera_t){
-        .category = ZVP_DIAL_CATEGORY_STILL, .raw = ZVP_EXP_RAW_P, .pp = ZVP_DIAL_PP_OFF,
+        .category = ZVP_DIAL_CATEGORY_STILL, .raw = ZVP_EXP_RAW_A, .pp = ZVP_DIAL_PP_OFF,
     };
     zvp_mode_dial_driver_init(&demo->driver, &ops);
     if (demo->physical_rocker) {
@@ -403,14 +412,14 @@ static bool expect(bool condition, const char *what)
 
 static bool scripted(demo_t *demo, const char *folder)
 {
-    printf("Host LVGL renderer, synthetic preview, mock camera (still P, PP off)\n");
+    printf("Host LVGL renderer, synthetic preview, mock camera (still A, PP off)\n");
     if (!frame(demo, folder, "00-baseline", 0)) return false;
 
-    /* W from P skips the unavailable AUTO and lands at 3. */
+    /* W from A skips the unavailable AUTO and lands at M4. */
     lever_stroke(demo, -1, 20);
     if (!frame(demo, folder, "01-open-w", 42) ||
         !frame(demo, folder, "02-auto-skipped", 200) ||
-        !expect(demo->driver.dial.candidate == ZVP_DIAL_MEMORY_3, "AUTO skipped")) {
+        !expect(demo->driver.dial.candidate == ZVP_DIAL_RECALL_LAST, "AUTO skipped")) {
         return false;
     }
     key(demo, ZVP_KEY_MENU, true, 220);
@@ -420,56 +429,56 @@ static bool scripted(demo_t *demo, const char *folder)
                 "skip demonstration cancelled")) return false;
     driver_step(demo, 1700);
 
-    /* T, T: P -> A -> S, settles 600 ms after release. */
+    /* T, T: A -> M -> 1, settles 600 ms after release. */
     lever_stroke(demo, 1, 1720);
     lever_stroke(demo, 1, 1800);
-    if (!frame(demo, folder, "04-candidate-s", 1900)) return false;
+    if (!frame(demo, folder, "04-candidate-1", 1900)) return false;
     driver_step(demo, 1822 + ZVP_DIAL_SETTLE_MS);
-    if (!frame(demo, folder, "05-applying-s", 1822 + ZVP_DIAL_SETTLE_MS + 5) ||
-        !frame(demo, folder, "06-applied-s", 1822 + ZVP_DIAL_SETTLE_MS + 60) ||
-        !expect(demo->camera.raw == ZVP_EXP_RAW_S && demo->camera.pp == ZVP_DIAL_PP_OFF,
-                "S applied")) {
+    if (!frame(demo, folder, "05-applying-1", 1822 + ZVP_DIAL_SETTLE_MS + 5) ||
+        !frame(demo, folder, "06-applied-1", 1822 + ZVP_DIAL_SETTLE_MS + 60) ||
+        !expect(demo->camera.raw == ZVP_EXP_CODE_RECALL && demo->camera.writes == 1u,
+                "in-camera slot recalled")) {
         return false;
     }
     driver_step(demo, 3000);
 
-    /* Choose S&Q with the body control. The dial leaves it selected. */
-    demo->camera.category = ZVP_DIAL_CATEGORY_SQ;
+    /* Choose movie with the body control. From one slot straight to another. */
+    demo->camera.category = ZVP_DIAL_CATEGORY_MOVIE;
     driver_step(demo, 3010);
-    for (int i = 0; i < 3; ++i) {
-        lever_stroke(demo, 1, 3020 + 60 * (uint64_t)i); /* S -> M -> 1 -> 2 */
+    for (int i = 0; i < 2; ++i) {
+        lever_stroke(demo, 1, 3020 + 60 * (uint64_t)i); /* 1 -> M1 -> M2 */
     }
-    if (!frame(demo, folder, "07-candidate-2", 3200)) return false;
+    if (!frame(demo, folder, "07-candidate-m2", 3200)) return false;
     key(demo, ZVP_KEY_ENTER, true, 3250);
     key(demo, ZVP_KEY_ENTER, false, 3260);
-    if (!frame(demo, folder, "08-applying-m-pp7", 3270)) return false;
-    driver_step(demo, 3330); /* M has landed, so the driver can request PP7. */
-    if (!frame(demo, folder, "09-sq-m-pp7", 3420) ||
-        !expect(demo->camera.category == ZVP_DIAL_CATEGORY_SQ &&
-                demo->camera.raw == ZVP_EXP_RAW_M && demo->camera.pp == 7 &&
-                demo->driver.dial.phase == ZVP_DIAL_CONFIRMED, "S&Q M, PP7")) {
+    if (!frame(demo, folder, "08-applying-m2", 3270) ||
+        !frame(demo, folder, "09-movie-m2", 3420) ||
+        !expect(demo->camera.category == ZVP_DIAL_CATEGORY_MOVIE &&
+                demo->camera.raw == ZVP_EXP_CODE_RECALL + 2 && demo->camera.writes == 2u &&
+                demo->driver.dial.phase == ZVP_DIAL_CONFIRMED, "movie M2")) {
         return false;
     }
     driver_step(demo, 6000);
 
-    /* W from 2 to 1 sets PP Off, with M and S&Q preserved. */
-    lever_stroke(demo, -1, 6020);
-    if (!frame(demo, folder, "10-candidate-1", 6200)) return false;
-    key(demo, ZVP_KEY_ENTER, true, 6250);
-    key(demo, ZVP_KEY_ENTER, false, 6260);
-    if (!frame(demo, folder, "11-applying-pp-off", 6270) ||
-        !frame(demo, folder, "12-sq-m-pp-off", 6400) ||
-        !expect(demo->camera.category == ZVP_DIAL_CATEGORY_SQ &&
-                demo->camera.raw == ZVP_EXP_RAW_M && demo->camera.pp == ZVP_DIAL_PP_OFF,
-                "S&Q M, PP off")) {
+    /* Without a card M1..M4 are grey and skipped: T from 1 goes to A. */
+    demo->camera.raw = ZVP_EXP_RAW_M;
+    demo->camera.no_card = true;
+    driver_step(demo, 6010);
+    lever_stroke(demo, 1, 6020);
+    lever_stroke(demo, 1, 6100);
+    if (!frame(demo, folder, "10-no-card", 6400) ||
+        !expect(demo->driver.dial.candidate == ZVP_DIAL_A, "card slots skipped")) {
         return false;
     }
+    key(demo, ZVP_KEY_MENU, true, 6450);
+    key(demo, ZVP_KEY_MENU, false, 6460);
+    demo->camera.no_card = false;
 
     /* MENU cancels a selection without writing. */
     driver_step(demo, 10000);
     unsigned writes = demo->camera.writes;
     lever_stroke(demo, 1, 10020);
-    if (!frame(demo, folder, "13-candidate-2", 10100)) return false;
+    if (!frame(demo, folder, "13-candidate", 10100)) return false;
     key(demo, ZVP_KEY_MENU, true, 10150);
     key(demo, ZVP_KEY_MENU, false, 10160);
     if (!frame(demo, folder, "14-cancelled", 10200) ||

@@ -229,7 +229,93 @@ static int mod_safety_init(zvp_runtime_t *rt, uint32_t c1_code)
     zvp_safety_platform_ops_t sops;
     zvp_bridge_init_safety_ops(&sops);
     zvp_safety_init(&rt->safety, &sops);
+    zvp_ev_meter_init(&rt->ev_meter);
+    rt->safety.meter = true;
     return 0;
+}
+
+/* The camera's own shooting screen, nothing of ours over it. */
+static bool ev_meter_screen(const zvp_runtime_t *rt)
+{
+    if (rt->input.menu_visible || rt->input.playback_active || zvp_runtime_is_power_quiescing()) {
+        return false;
+    }
+#if ZVP_FEAT_LUT
+    if (rt->input.lut_drawer_open) {
+        return false;
+    }
+#endif
+#if ZVP_FEAT_ZOOM_LEVER
+    if (rt->input.mode_dial_visible) {
+        return false;
+    }
+#endif
+#if ZVP_FEAT_ASPECT
+    if (rt->aspect.hw.camera_in_playback) {
+        return false;
+    }
+#endif
+#if ZVP_FEAT_FILTER_LOG
+    if (rt->pb_tag.in_playback) {
+        return false;
+    }
+#endif
+    return true;
+}
+
+bool zvp_runtime_ev_meter_shown(const zvp_runtime_t *rt)
+{
+    return rt && rt->ev_meter.visible && ev_meter_screen(rt);
+}
+
+int zvp_runtime_set_ev_meter(zvp_ev_meter_mode_t mode)
+{
+    zvp_runtime_t *rt = zvp_runtime_get();
+    if (!rt || (unsigned)mode >= (unsigned)ZVP_EV_METER_MODE_COUNT) {
+        return -1;
+    }
+    rt->ev_meter.mode = mode;
+    rt->safety.meter = mode != ZVP_EV_METER_OFF;
+    int rc = zvp_safety_apply(&rt->safety);
+    zvp_logf("[ev-meter] mode=%u rc=%d", (unsigned)mode, rc);
+    return rc;
+}
+
+static bool ev_meter_tick(zvp_runtime_t *rt, uint64_t now_ms)
+{
+    static bool s_tried = false;
+    static uint32_t s_log_left = 80u;
+    zvp_ev_meter_t *m = &rt->ev_meter;
+    if (m->mode == ZVP_EV_METER_OFF && !m->visible) {
+        return false;
+    }
+    if (rt->ev_meter_poll_ms != 0u && now_ms >= rt->ev_meter_poll_ms &&
+        now_ms - rt->ev_meter_poll_ms < ZVP_EV_METER_POLL_MS) {
+        return false;
+    }
+    rt->ev_meter_poll_ms = now_ms;
+    const bool screen = ev_meter_screen(rt);
+    if (screen && rt->guard_cleared && !rt->safety.hooks_installed && !s_tried) {
+        s_tried = true; /* no saved settings yet: nobody has applied anything */
+        (void)zvp_safety_apply(&rt->safety);
+    }
+    zvp_safety_still_stat_t st;
+    memset(&st, 0, sizeof(st));
+    const bool ok = screen && zvp_safety_read_stat(&rt->safety, &st) == 0;
+    const bool was = m->visible;
+    const zvp_ev_meter_why_t why = m->why;
+    const bool changed = zvp_ev_meter_update(m, ok ? &st : NULL,
+                                             (rt->safety.active_flags & ZVP_SAFETY_FLAG_HARD) != 0u,
+                                             rt->safety.eff_still_tv, now_ms);
+    if (ok && s_log_left > 0u && (was != m->visible || why != m->why)) {
+        --s_log_left;
+        zvp_logf("[ev-meter] %s thirds=%d why=%u gap=%d mm=%d scene=0x%04X..0x%04X exp=%u iso=0x%X slowest=0x%04X mode=%u",
+                 m->visible ? "show" : "hide", m->thirds, (unsigned)m->why,
+                 (int)st.ev_gap, (int)st.ev_gap_mm, (unsigned)st.ev_min, (unsigned)st.ev_max,
+                 (unsigned)st.last_exp, (unsigned)st.last_iso, (unsigned)st.last_slow_tv,
+                 (unsigned)st.last_mode);
+    }
+    return changed;
 }
 
 static bool mod_safety_tick(zvp_runtime_t *rt, uint64_t now_ms,
@@ -256,6 +342,9 @@ static bool mod_safety_tick(zvp_runtime_t *rt, uint64_t now_ms,
             }
         }
     }
+    if (rt->safety.initialized && ev_meter_tick(rt, now_ms) && out_need_overlay_sync) {
+        *out_need_overlay_sync = true;
+    }
     if (rt->safety_toast_until_ms != 0u && now_ms >= rt->safety_toast_until_ms) {
         rt->safety_toast_until_ms = 0u;
         if (rt->ui.built) {
@@ -277,6 +366,8 @@ static int mod_safety_reset_factory(zvp_runtime_t *rt)
     zvp_safety_platform_ops_t saved_ops = rt->safety.ops;
     int rc = zvp_safety_shutdown(&rt->safety);
     zvp_safety_init(&rt->safety, &saved_ops);
+    zvp_ev_meter_init(&rt->ev_meter);
+    rt->safety.meter = true;
     rt->safety_toast_until_ms = 0u;
     return rc;
 }

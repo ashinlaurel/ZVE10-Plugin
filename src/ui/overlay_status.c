@@ -397,6 +397,11 @@ void zvp_ui_overlay_lut_badge_sync(zvp_ui_t *ui, bool show, const zvp_runtime_t 
 }
 #endif
 
+void zvp_ui_overlay_status_mark_dirty(void)
+{
+    s_ov.pending = true;
+}
+
 bool zvp_ui_overlay_status_redraw_pending(void)
 {
     return s_ov.pending;

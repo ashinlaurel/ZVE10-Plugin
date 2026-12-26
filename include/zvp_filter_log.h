@@ -16,9 +16,10 @@ extern "C" {
 
 #define ZVP_FLOG_CFG_PATH       "/setting/zvp/zvp_filter_log.cfg"
 #define ZVP_FLOG_CFG_MAGIC      0x464C4F47u /* "FLOG" */
-/* 2: playback shows the film name from this record. An "off" saved by version 1
- * is ignored once, so the record is on after the update; it can be turned off again. */
-#define ZVP_FLOG_CFG_VERSION    2u
+/* Playback shows the film name from this record. An "off" saved by an older version
+ * is ignored once, so the names are on after the update; they can be turned off again.
+ * 3: the switch did not say that it also hides the names. */
+#define ZVP_FLOG_CFG_VERSION    3u
 #define ZVP_FLOG_PATH_MAX       256u
 #define ZVP_FLOG_QUEUE_CAP      16u
 #define ZVP_FLOG_RECENT_DEDUP   4u

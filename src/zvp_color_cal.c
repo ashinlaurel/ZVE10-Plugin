@@ -1689,7 +1689,7 @@ int zvp_color_cal_step_bright(zvp_color_cal_ctx_t *ctx, int delta, bool persist_
 
 bool zvp_color_cal_sync_external_bright(zvp_color_cal_ctx_t *ctx, uint64_t now_ms)
 {
-    if (!ctx || ctx->hw_bright_sync_pending) {
+    if (!ctx || ctx->hw_bright_sync_pending || ctx->bright_hold) {
         return false;
     }
     uint8_t hw_lv = ZVP_CAL_BRIGHT_0;

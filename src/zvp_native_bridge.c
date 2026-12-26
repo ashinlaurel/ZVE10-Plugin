@@ -6,6 +6,7 @@
 #include "zvp_zplook_builtins.h"
 #endif
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -2237,6 +2238,168 @@ bool zvp_bridge_picture_profile_apply(int pp)
     int value = pp == ZVP_DIAL_PP_OFF ? ZVP_PP_STOCK_OFF : pp - 1;
     s_expmode.pp_set(manager, ZVP_PP_FUNCTION_ID, value);
     return true; /* 生效由驱动另行读回 */
+}
+
+/* ----------------------------------------------------------------------------
+ * Memory recall (Sony: Shoot Mode > Recall Camera Set.), viewUnified2 FW 2.03.
+ * The same steps as the stock menu followed by the Still/Movie/S&Q button:
+ *   1. setting 142 (StillShootMode) or 56 (MovieExposureMode) = the slot. Its setter
+ *      0x712380 / 0x759ac4 stores the slot number and the recall shooting mode.
+ *   2. CmnViewExpMode::changeShootingMode(previous category) loads the slot, from the
+ *      card for M1..M4. If that fails it goes back to the in-camera slot by itself.
+ *   3. CmnViewExpMode::openNextShootingView() reopens the shooting screen.
+ * Slot numbers (backup 0x010703ac): photo 1, 4..7; movie 2, 8..11.
+ * View 0xb9 looks similar but SAVES to a slot (viewSettingSaveRemote). Never open it.
+ * -------------------------------------------------------------------------- */
+#define ZVP_RECALL_STILL_FUNC   142
+#define ZVP_RECALL_MOVIE_FUNC   56
+#define ZVP_RECALL_STILL_BKID   0x01071D26 /* 0x39 = in-camera, 0x3a..0x3d = M1..M4 */
+#define ZVP_RECALL_STILL_BASE   0x39u
+#define ZVP_RECALL_MOVIE_BASE   0x34u      /* in ZVP_MOVIE_EXP_BKID, same order */
+#define ZVP_RECALL_STILL_REC    0x18u      /* ZVP_REC_MODE_BKID while recalled */
+#define ZVP_RECALL_FUNC_TABLE   0x00A18804u /* setting id -> element id */
+#define ZVP_RECALL_PROFILE_MAX  12u
+#define ZVP_RECALL_CHECK_MS     2000u
+
+static struct {
+    bool     probed;
+    bool     ok;
+    void  *(*ctor)(void *self);
+    void  *(*dtor)(void *self);
+    int    (*change)(void *self, uint8_t previous_category);
+    void   (*open_next)(void *self);
+    int    (*list_info)(uint8_t index, void *out);
+    bool     checked;
+    uint64_t checked_ms;
+    uint32_t registered; /* bit n = card slot n: 1..4 photo, 5..8 movie */
+} s_recall;
+
+/* Sony's own function. zvp_hal_find_sym() asks the whole process first and would return
+ * this plug-in's Skip S&Q wrappers for two of these names (zvp_entry.c). */
+static void *recall_sym(const char *name)
+{
+#if defined(ZVP_HOST_TEST)
+    (void)name;
+    return NULL;
+#else
+    static void *vu2;
+    if (!vu2) vu2 = dlopen("/usr/lib/viewUnified2.so", RTLD_NOLOAD | RTLD_LAZY);
+    return vu2 ? dlsym(vu2, name) : NULL;
+#endif
+}
+
+static bool recall_resolve(void)
+{
+    if (s_recall.probed) return s_recall.ok;
+    s_recall.probed = true;
+    expmode_resolve();
+    const uintptr_t vb = zvp_hal_find_module_base("viewUnified2.so");
+    void *ctor = recall_sym("_ZN14CmnViewExpModeC1Ev");
+    void *dtor = recall_sym("_ZN14CmnViewExpModeD1Ev");
+    void *change = recall_sym("_ZN14CmnViewExpMode18changeShootingModeEh");
+    void *open_next = recall_sym("_ZN14CmnViewExpMode20openNextShootingViewEv");
+    void *info = recall_sym("_ZN22CameraProfileServiceIf12get_listInfoEhPNS_8ListInfoE");
+    bool ok = vb != 0u && s_expmode.pp_set && s_expmode.read_category &&
+              ctor == (void *)(vb + 0x6d1a5du) && dtor == (void *)(vb + 0x6d1a77u) &&
+              change == (void *)(vb + 0x6d2b05u) && open_next == (void *)(vb + 0x6d2625u);
+    if (ok) {
+        const uint32_t *table = (const uint32_t *)(vb + ZVP_RECALL_FUNC_TABLE);
+        ok = table[ZVP_RECALL_STILL_FUNC] == 467u && table[ZVP_RECALL_MOVIE_FUNC] == 31u;
+    }
+    if (ok) {
+        memcpy(&s_recall.ctor, &ctor, sizeof(ctor));
+        memcpy(&s_recall.dtor, &dtor, sizeof(dtor));
+        memcpy(&s_recall.change, &change, sizeof(change));
+        memcpy(&s_recall.open_next, &open_next, sizeof(open_next));
+        memcpy(&s_recall.list_info, &info, sizeof(info));
+    }
+    s_recall.ok = ok;
+    zvp_logf("[recall] available=%d card_list=%d (base=%d ctor=%d dtor=%d change=%d open=%d)",
+             ok ? 1 : 0, info != NULL ? 1 : 0, vb != 0u ? 1 : 0,
+             ctor == (void *)(vb + 0x6d1a5du) ? 1 : 0, dtor == (void *)(vb + 0x6d1a77u) ? 1 : 0,
+             change == (void *)(vb + 0x6d2b05u) ? 1 : 0,
+             open_next == (void *)(vb + 0x6d2625u) ? 1 : 0);
+    return ok;
+}
+
+/* Which card slots hold a set, as changeShootingMode looks them up. */
+static void recall_check_card(void)
+{
+    const uint64_t now = zvp_monotonic_ms();
+    if (s_recall.checked && now - s_recall.checked_ms < ZVP_RECALL_CHECK_MS) return;
+    uint32_t found = 0u;
+    for (unsigned i = 1u; s_recall.list_info && i <= ZVP_RECALL_PROFILE_MAX; ++i) {
+        _Alignas(8) uint8_t info[64] = {0}; /* [0] slot, [1] registered; Sony uses 18 bytes */
+        if (s_recall.list_info((uint8_t)i, info) == 0 && info[1] != 0u &&
+            info[0] >= 1u && info[0] <= ZVP_RECALL_PROFILE_MAX) {
+            found |= 1u << info[0];
+        }
+    }
+    if (!s_recall.checked || found != s_recall.registered) {
+        zvp_logf("[recall] card slots 0x%04x", (unsigned)found);
+    }
+    s_recall.checked = true;
+    s_recall.checked_ms = now;
+    s_recall.registered = found;
+}
+
+bool zvp_bridge_recall_ready(uint8_t category, unsigned slot)
+{
+    if (slot >= ZVP_DIAL_RECALL_COUNT || !recall_resolve() ||
+        (category != ZVP_DIAL_CATEGORY_STILL && category != ZVP_DIAL_CATEGORY_MOVIE)) {
+        return false;
+    }
+    if (slot == 0u) return true;
+    recall_check_card();
+    const unsigned bit = slot + (category == ZVP_DIAL_CATEGORY_MOVIE ? 4u : 0u);
+    return (s_recall.registered & (1u << bit)) != 0u;
+}
+
+int zvp_bridge_recall_active(uint8_t category)
+{
+    if (!recall_resolve()) return -1;
+    uint32_t v = UINT32_MAX;
+    uint32_t base = ZVP_RECALL_MOVIE_BASE;
+    int bkid = (int)ZVP_MOVIE_EXP_BKID;
+    if (category == ZVP_DIAL_CATEGORY_STILL) {
+        if (s_expmode.read_category(ZVP_REC_MODE_BKID, &v) != 0 ||
+            (v & 0xffu) != ZVP_RECALL_STILL_REC) {
+            return -1;
+        }
+        base = ZVP_RECALL_STILL_BASE;
+        bkid = ZVP_RECALL_STILL_BKID;
+    } else if (category != ZVP_DIAL_CATEGORY_MOVIE) {
+        return -1;
+    }
+    v = UINT32_MAX;
+    if (s_expmode.read_category(bkid, &v) != 0) return -1;
+    v &= 0xffu;
+    return v >= base && v < base + 5u ? (int)(v - base) : -1; /* 3, 4 = M3, M4 */
+}
+
+bool zvp_bridge_recall_apply(uint8_t category, unsigned slot)
+{
+    uint8_t current;
+    s_recall.checked = false; /* the card may have changed */
+    if (!zvp_bridge_recall_ready(category, slot) ||
+        !zvp_bridge_shoot_category_read(&current) || current != category) {
+        return false;
+    }
+    void *manager = mode_dial_pp_manager();
+    if (!manager) return false;
+    const bool movie = category == ZVP_DIAL_CATEGORY_MOVIE;
+    s_expmode.pp_set(manager, movie ? ZVP_RECALL_MOVIE_FUNC : ZVP_RECALL_STILL_FUNC,
+                     (movie ? 13 : 8) + (int)slot);
+    /* Sony reserves 0xda0 bytes for this object. UI thread only. */
+    _Alignas(8) static uint8_t s_mode[0x1000];
+    memset(s_mode, 0, sizeof(s_mode));
+    s_recall.ctor(s_mode);
+    (void)s_recall.change(s_mode, movie ? 0u : 2u); /* photo -> movie, S&Q -> photo */
+    s_recall.open_next(s_mode);
+    s_recall.dtor(s_mode);
+    zvp_logf("[recall] category=%u slot=%u active=%d", (unsigned)category, slot,
+             zvp_bridge_recall_active(category));
+    return true;
 }
 
 void zvp_bridge_read_shoot_state(zvp_shoot_state_t *out)

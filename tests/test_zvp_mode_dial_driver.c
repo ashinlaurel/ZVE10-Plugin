@@ -9,6 +9,16 @@
 #include <string.h>
 
 /* Stand-in for exposure model 11, Picture Profile and the body MODE selection. */
+/* The state machine and driver work with any eight stops. These tests use a generic
+ * set, P A S M 1 2 3 AUTO, in the eight positions. */
+#define T_P ((zvp_mode_dial_mode_t)0)
+#define T_A ((zvp_mode_dial_mode_t)1)
+#define T_S ((zvp_mode_dial_mode_t)2)
+#define T_M ((zvp_mode_dial_mode_t)3)
+#define T_1 ((zvp_mode_dial_mode_t)4)
+#define T_2 ((zvp_mode_dial_mode_t)5)
+#define T_3 ((zvp_mode_dial_mode_t)6)
+
 typedef struct {
     int32_t raw;        /* exposure mode in the selected category */
     int pp;             /* 0 = off, 1..10 */
@@ -80,6 +90,18 @@ static bool mock_read_category(void *user, uint8_t *out)
     return m->category != ZVP_DIAL_CATEGORY_UNKNOWN;
 }
 
+/* Numbered stops as M plus a fixed Picture Profile: the driver still supports it. */
+static void preset_scenes(zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT])
+{
+    zvp_mode_dial_default_scenes(scenes);
+    for (int i = 0; i < 4; ++i) { /* P A S M */
+        scenes[i] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_P + i, ZVP_DIAL_PP_KEEP};
+    }
+    scenes[T_1] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_M, ZVP_DIAL_PP_OFF};
+    scenes[T_2] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_M, 7};
+    scenes[T_3] = (zvp_mode_dial_scene_t){ZVP_EXP_RAW_M, 8};
+}
+
 typedef struct {
     mock_camera_t cam;
     zvp_mode_dial_driver_t drv;
@@ -96,10 +118,14 @@ static void rig_init(rig_t *r, uint8_t category, int32_t raw, int pp)
         .readable = true, .apply_ok = true, .pp_ok = true,
     };
     zvp_mode_dial_driver_ops_t ops = {
-        mock_read, mock_apply, mock_read_pp, mock_apply_pp,
-        mock_read_category, &r->cam,
+        .read_raw = mock_read, .apply_raw = mock_apply,
+        .read_pp = mock_read_pp, .apply_pp = mock_apply_pp,
+        .read_category = mock_read_category, .user = &r->cam,
     };
     zvp_mode_dial_driver_init(&r->drv, &ops);
+    zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
+    preset_scenes(scenes);
+    zvp_mode_dial_driver_set_scenes(&r->drv, scenes);
     zvp_mode_dial_queue_init(&r->queue);
     r->env = (zvp_mode_dial_env_t){ .enabled = true, .standby = true, .category = category };
 }
@@ -130,22 +156,117 @@ static void test_raw_mapping_and_scenes(void)
 {
     zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
     zvp_mode_dial_default_scenes(scenes);
-    for (int mode = ZVP_DIAL_P; mode <= ZVP_DIAL_M; ++mode) {
+    static const struct { zvp_mode_dial_mode_t mode; int32_t raw; } plain[] = {
+        {ZVP_DIAL_A, ZVP_EXP_RAW_A}, {ZVP_DIAL_M, ZVP_EXP_RAW_M},
+    };
+    for (unsigned i = 0; i < 2u; ++i) {
         zvp_mode_dial_mode_t read_mode = ZVP_DIAL_MODE_UNKNOWN;
-        assert(zvp_mode_dial_mode_from_raw(mode + 1, &read_mode));
-        assert(read_mode == (zvp_mode_dial_mode_t)mode);
-        assert(scenes[mode].exposure_raw == mode + 1);
-        assert(scenes[mode].picture_profile == ZVP_DIAL_PP_KEEP);
+        assert(zvp_mode_dial_mode_from_raw(plain[i].raw, &read_mode));
+        assert(read_mode == plain[i].mode);
+        assert(scenes[plain[i].mode].exposure_raw == plain[i].raw);
+        assert(scenes[plain[i].mode].picture_profile == ZVP_DIAL_PP_KEEP);
     }
-    const int profiles[] = {ZVP_DIAL_PP_OFF, 7, 8};
-    for (int i = 0; i < 3; ++i) {
-        const zvp_mode_dial_scene_t *scene = &scenes[ZVP_DIAL_MEMORY_1 + i];
-        assert(scene->exposure_raw == ZVP_EXP_RAW_M);
-        assert(scene->picture_profile == profiles[i]);
+    assert(!zvp_mode_dial_mode_from_raw(ZVP_EXP_RAW_P, NULL));
+    assert(!zvp_mode_dial_mode_from_raw(ZVP_EXP_RAW_S, NULL));
+    for (int i = 0; i < ZVP_DIAL_RECALL_COUNT; ++i) {
+        zvp_mode_dial_mode_t read_mode = ZVP_DIAL_MODE_UNKNOWN;
+        assert(scenes[ZVP_DIAL_RECALL + i].exposure_raw == ZVP_EXP_CODE_RECALL + i);
+        assert(scenes[ZVP_DIAL_RECALL + i].picture_profile == ZVP_DIAL_PP_KEEP);
+        assert(zvp_mode_dial_mode_from_raw(ZVP_EXP_CODE_RECALL + i, &read_mode));
+        assert(read_mode == (zvp_mode_dial_mode_t)(ZVP_DIAL_RECALL + i));
     }
+    assert(!zvp_mode_dial_mode_from_raw(ZVP_EXP_CODE_RECALL + ZVP_DIAL_RECALL_COUNT, NULL));
     assert(scenes[ZVP_DIAL_AUTO].exposure_raw == 0);
     assert(scenes[ZVP_DIAL_AUTO].picture_profile == ZVP_DIAL_PP_KEEP);
     assert(!zvp_mode_dial_mode_from_raw(0, NULL));
+}
+
+static unsigned s_recall_slots; /* bit n = slot n is registered */
+static bool mock_recall_ready(void *user, uint8_t category, unsigned slot)
+{
+    (void)user;
+    assert(category == ZVP_DIAL_CATEGORY_STILL || category == ZVP_DIAL_CATEGORY_MOVIE);
+    return (s_recall_slots & (1u << slot)) != 0u;
+}
+
+static void recall_rig(rig_t *r, uint8_t category, int32_t raw)
+{
+    zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
+    rig_init(r, category, raw, 4);
+    r->drv.ops.recall_ready = mock_recall_ready;
+    zvp_mode_dial_default_scenes(scenes);
+    zvp_mode_dial_driver_set_scenes(&r->drv, scenes);
+    rig_step(r, 0u);
+}
+
+static void test_memory_recall(void)
+{
+    const uint8_t numbered = 0x1fu << ZVP_DIAL_RECALL;
+    zvp_mode_dial_reading_t reading;
+    rig_t r;
+    for (uint8_t cat = ZVP_DIAL_CATEGORY_STILL; cat <= ZVP_DIAL_CATEGORY_MOVIE; ++cat) {
+        for (int i = 0; i < ZVP_DIAL_RECALL_COUNT; ++i) {
+            s_recall_slots = 0x1fu;
+            recall_rig(&r, cat, ZVP_EXP_RAW_A);
+            turn(&r, 2 + i, 10u);
+            push(&r, ZVP_DIAL_EV_CONFIRM, 150u);
+            rig_step(&r, 160u);
+            assert(r.out.confirmed && r.cam.raw == ZVP_EXP_CODE_RECALL + i);
+            assert(r.cam.writes == 1u && r.cam.pp_writes == 0u && r.cam.pp == 4);
+            assert(r.drv.dial.actual == (zvp_mode_dial_mode_t)(ZVP_DIAL_RECALL + i));
+            /* back to M */
+            turn(&r, -(1 + i), 3000u);
+            push(&r, ZVP_DIAL_EV_CONFIRM, 3150u);
+            rig_step(&r, 3160u);
+            assert(r.out.confirmed && r.cam.raw == ZVP_EXP_RAW_M && r.cam.writes == 2u);
+        }
+    }
+    /* no card: only the in-camera slot */
+    s_recall_slots = 1u;
+    recall_rig(&r, ZVP_DIAL_CATEGORY_MOVIE, ZVP_EXP_RAW_M);
+    assert(zvp_mode_dial_driver_read(&r.drv, &reading));
+    assert((reading.writable & numbered) == ZVP_DIAL_MODE_BIT(ZVP_DIAL_RECALL));
+    assert((reading.pp_modes & numbered) == 0u && (reading.preset_modes & numbered) == 0u);
+    /* S&Q and a camera without the functions: none */
+    s_recall_slots = 0x1fu;
+    recall_rig(&r, ZVP_DIAL_CATEGORY_SQ, ZVP_EXP_RAW_M);
+    assert(zvp_mode_dial_driver_read(&r.drv, &reading) && (reading.writable & numbered) == 0u);
+    recall_rig(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_M);
+    r.drv.ops.recall_ready = NULL;
+    assert(zvp_mode_dial_driver_read(&r.drv, &reading) && (reading.writable & numbered) == 0u);
+    /* the camera falls back to the in-camera slot: not confirmed as M1 */
+    recall_rig(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_A);
+    r.cam.async = true;
+    turn(&r, 3, 10u);
+    push(&r, ZVP_DIAL_EV_CONFIRM, 150u);
+    rig_step(&r, 160u);
+    r.cam.raw = ZVP_EXP_CODE_RECALL;
+    rig_step(&r, 200u);
+    assert(!r.out.confirmed && r.cam.writes == 1u);
+    rig_step(&r, 160u + ZVP_DIAL_TIMEOUT_MS + 10u);
+    assert(!r.out.confirmed && r.drv.apply_failures + (r.drv.dial.phase == ZVP_DIAL_REJECTED) > 0u);
+}
+
+/* P and S are not on the dial. The camera may still be in one of them. */
+static void test_stock_only_modes(void)
+{
+    zvp_mode_dial_reading_t reading;
+    rig_t r;
+    s_recall_slots = 0x1fu;
+    recall_rig(&r, ZVP_DIAL_CATEGORY_MOVIE, ZVP_EXP_RAW_S);
+    assert(zvp_mode_dial_driver_read(&r.drv, &reading) && !reading.exact);
+    /* opened and confirmed without a turn: nothing changes */
+    push(&r, ZVP_DIAL_EV_OPEN_WHEEL, 10u);
+    rig_step(&r, 20u);
+    assert(r.out.visible);
+    push(&r, ZVP_DIAL_EV_CONFIRM, 30u);
+    rig_step(&r, 40u);
+    assert(!r.out.visible && r.cam.writes == 0u && r.cam.raw == ZVP_EXP_RAW_S);
+    /* one stop on is A */
+    turn(&r, 1, 3000u);
+    push(&r, ZVP_DIAL_EV_CONFIRM, 3150u);
+    rig_step(&r, 3160u);
+    assert(r.out.confirmed && r.cam.raw == ZVP_EXP_RAW_A && r.cam.writes == 1u);
 }
 
 static void test_queue_order_overflow_and_actions(void)
@@ -195,14 +316,14 @@ static void test_reading_places_camera_state(void)
     rig_init(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_M, 8);
     rig_step(&r, 0u);
     assert(zvp_mode_dial_driver_read(&r.drv, &reading));
-    assert(reading.active == ZVP_DIAL_M && reading.exact);
+    assert(reading.active == T_M && reading.exact);
     assert(reading.writable == (ZVP_DIAL_ALL_MODES & ~ZVP_DIAL_MODE_BIT(ZVP_DIAL_AUTO)));
 
     r.cam.pp_ok = false;
     rig_step(&r, 10u);
     assert(zvp_mode_dial_driver_read(&r.drv, &reading));
-    assert(reading.active == ZVP_DIAL_M && reading.exact);
-    assert(r.out.ready && reading.writable == ZVP_DIAL_PASM_MODES);
+    assert(reading.active == T_M && reading.exact);
+    assert(r.out.ready && reading.writable == 0x0fu);
 
     r.cam.raw = 6; /* unknown original mode, shown near unverified AUTO */
     assert(zvp_mode_dial_driver_read(&r.drv, &reading));
@@ -228,7 +349,7 @@ static void test_presets_and_plain_m_in_each_category(void)
             push(&r, ZVP_DIAL_EV_CONFIRM, 150u);
             rig_step(&r, 160u);
             assert(r.out.confirmed &&
-                   r.drv.dial.actual == (zvp_mode_dial_mode_t)(ZVP_DIAL_MEMORY_1 + i));
+                   r.drv.dial.actual == (zvp_mode_dial_mode_t)(T_1 + i));
             assert(r.cam.category == categories[category] && r.cam.raw == ZVP_EXP_RAW_M);
             assert(r.cam.pp == profiles[i] && r.cam.writes == 1u && r.cam.pp_writes == 1u);
 
@@ -237,7 +358,7 @@ static void test_presets_and_plain_m_in_each_category(void)
             turn(&r, -(1 + i), 2010u);
             push(&r, ZVP_DIAL_EV_CONFIRM, 2080u);
             rig_step(&r, 2090u);
-            assert(r.out.confirmed && r.drv.dial.actual == ZVP_DIAL_M);
+            assert(r.out.confirmed && r.drv.dial.actual == T_M);
             assert(r.cam.category == categories[category] && r.cam.pp == profiles[i]);
             assert(r.cam.writes == 1u && r.cam.pp_writes == 1u);
 
@@ -290,7 +411,7 @@ static void test_auto_is_skipped_when_unavailable(void)
     rig_step(&r, 0u);
     turn(&r, -1, 10u); /* P -> 3, past AUTO */
     rig_step(&r, 30u);
-    assert(r.drv.dial.candidate == ZVP_DIAL_MEMORY_3 && r.out.visible);
+    assert(r.drv.dial.candidate == T_3 && r.out.visible);
     turn(&r, 1, 50u); /* 3 -> P, past AUTO */
     rig_step(&r, 70u); /* the UI shows the release before its settle delay ends */
     rig_step(&r, 60u + ZVP_DIAL_SETTLE_MS);
@@ -300,7 +421,7 @@ static void test_auto_is_skipped_when_unavailable(void)
 
     /* A verified AUTO raw can be supplied through the scene table. */
     zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
-    zvp_mode_dial_default_scenes(scenes);
+    preset_scenes(scenes);
     scenes[ZVP_DIAL_AUTO].exposure_raw = 9;
     zvp_mode_dial_driver_set_scenes(&r.drv, scenes);
     turn(&r, -1, 2000u);
@@ -314,7 +435,7 @@ static void test_auto_is_skipped_when_unavailable(void)
     rig_step(&sq, 0u);
     turn(&sq, -1, 10u);
     rig_step(&sq, 25u);
-    assert(sq.drv.dial.candidate == ZVP_DIAL_MEMORY_3);
+    assert(sq.drv.dial.candidate == T_3);
     push(&sq, ZVP_DIAL_EV_CONFIRM, 30u);
     rig_step(&sq, 40u);
     assert(sq.out.confirmed && sq.cam.raw == ZVP_EXP_RAW_M && sq.cam.pp == 8);
@@ -323,7 +444,7 @@ static void test_auto_is_skipped_when_unavailable(void)
 static void test_iauto_scene(uint8_t category)
 {
     zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
-    zvp_mode_dial_default_scenes(scenes);
+    preset_scenes(scenes);
     scenes[ZVP_DIAL_AUTO].exposure_raw = ZVP_EXP_CODE_IAUTO;
 
     /* P -> AUTO is one W detent; the runtime reports iAuto as the plug-in code. */
@@ -349,7 +470,7 @@ static void test_iauto_scene(uint8_t category)
     turn(&r, 1, 2010u);
     push(&r, ZVP_DIAL_EV_CONFIRM, 2030u);
     rig_step(&r, 2040u);
-    assert(r.out.confirmed && r.drv.dial.actual == ZVP_DIAL_P && r.cam.raw == ZVP_EXP_RAW_P);
+    assert(r.out.confirmed && r.drv.dial.actual == T_P && r.cam.raw == ZVP_EXP_RAW_P);
     assert(r.cam.writes == 2u);
 
     /* AUTO -> 2 waits for the engine to restart before it writes PP7. */
@@ -370,7 +491,7 @@ static void test_iauto_scene(uint8_t category)
     assert(slow.cam.pp_writes == 1u && slow.cam.requested_pp == 7 && !slow.out.confirmed);
     slow.cam.pp = slow.cam.requested_pp;
     rig_step(&slow, 7100u);
-    assert(slow.out.confirmed && slow.drv.dial.actual == ZVP_DIAL_MEMORY_2);
+    assert(slow.out.confirmed && slow.drv.dial.actual == T_2);
 
 }
 
@@ -389,7 +510,7 @@ static void test_async_readback_and_timeout(void)
     assert(r.drv.dial.phase == ZVP_DIAL_APPLYING && !r.out.visible && r.out.ready);
     turn(&r, 1, 50u); /* absorbed while applying */
     rig_step(&r, 70u);
-    assert(r.drv.dial.candidate == ZVP_DIAL_A && r.cam.writes == 1u && !r.out.visible);
+    assert(r.drv.dial.candidate == T_A && r.cam.writes == 1u && !r.out.visible);
 
     r.cam.raw = r.cam.requested; /* the model catches up */
     rig_step(&r, 120u);
@@ -472,7 +593,7 @@ static void test_external_category_change_cancels_selection(void)
     rig_step(&r, 0u);
     turn(&r, 1, 10u);
     rig_step(&r, 30u);
-    assert(r.out.visible && r.drv.dial.candidate == ZVP_DIAL_A);
+    assert(r.out.visible && r.drv.dial.candidate == T_A);
 
     r.cam.category = ZVP_DIAL_CATEGORY_STILL;
     push(&r, ZVP_DIAL_EV_CONFIRM, 40u);
@@ -523,7 +644,7 @@ static void test_stalled_ui_replays_deadlines_in_order(void)
     rig_step(&r, 1000u);
     assert(r.cam.writes == 1u && r.cam.raw == ZVP_EXP_RAW_A);
     assert(r.drv.dial.phase == ZVP_DIAL_SELECTING);
-    assert(r.drv.dial.actual == ZVP_DIAL_A && r.drv.dial.candidate == ZVP_DIAL_S);
+    assert(r.drv.dial.actual == T_A && r.drv.dial.candidate == T_S);
 
     /* Events stamped before the previous step are clamped, not replayed backwards. */
     push(&r, ZVP_DIAL_EV_CANCEL, 500u);
@@ -557,10 +678,10 @@ static void test_long_hold_skips_unavailable_detents(void)
     rig_step(&r, 0u);
     push(&r, ZVP_DIAL_EV_T_PRESS, 0u);
     rig_step(&r, 10u);
-    assert(r.drv.dial.candidate == ZVP_DIAL_A);
+    assert(r.drv.dial.candidate == T_A);
     static const zvp_mode_dial_mode_t next[] = {
-        ZVP_DIAL_S, ZVP_DIAL_M, ZVP_DIAL_MEMORY_1, ZVP_DIAL_MEMORY_2,
-        ZVP_DIAL_MEMORY_3, ZVP_DIAL_P, ZVP_DIAL_A,
+        T_S, T_M, T_1, T_2,
+        T_3, T_P, T_A,
     };
     for (unsigned i = 0; i < sizeof(next) / sizeof(next[0]); ++i) {
         rig_step(&r, ZVP_DIAL_HOLD_MS + i * ZVP_DIAL_REPEAT_MS);
@@ -697,7 +818,7 @@ static void test_input_to_driver_end_to_end(void)
     }
     rig_step(&r, 40u);
     zvp_input_set_mode_dial_visible(&st, r.out.visible);
-    assert(r.out.visible && r.drv.dial.candidate == ZVP_DIAL_M);
+    assert(r.out.visible && r.drv.dial.candidate == T_M);
 
     uint32_t a = zvp_input_process_key(&st, ZVP_KEY_ENTER, true, 50u);
     zvp_mode_dial_queue_push_actions(&r.queue, a, true, 50u);
@@ -716,7 +837,7 @@ static void test_input_to_driver_end_to_end(void)
     }
     rig_step(&r, 230u);
     zvp_input_set_mode_dial_visible(&st, r.out.visible);
-    assert(r.out.visible && r.drv.dial.candidate == ZVP_DIAL_S);
+    assert(r.out.visible && r.drv.dial.candidate == T_S);
     a = zvp_input_process_key(&st, ZVP_KEY_ENTER, true, 240u);
     zvp_mode_dial_queue_push_actions(&r.queue, a, true, 240u);
     rig_step(&r, 250u);
@@ -764,7 +885,7 @@ static void test_rocker_press_shows_motion_before_release(void)
         zvp_mode_dial_layout_t layout;
         assert(r.out.visible && r.drv.dial.moving);
         assert(zvp_mode_dial_layout(&r.drv.dial, 20u, 640, 480, &layout));
-        int32_t last_x = layout.modes[ZVP_DIAL_P].label.x;
+        int32_t last_x = layout.modes[T_P].label.x;
         assert(last_x == layout.center.x);
 
         /* Follow the letter that starts at 12 o'clock. W goes left (CCW), T right (CW). */
@@ -774,7 +895,7 @@ static void test_rocker_press_shows_motion_before_release(void)
             assert(r.out.visible && r.drv.dial.moving && r.cam.writes == 0u);
             assert(r.cam.reads == reads);
             assert(zvp_mode_dial_layout(&r.drv.dial, now, 640, 480, &layout));
-            int32_t x = layout.modes[ZVP_DIAL_P].label.x;
+            int32_t x = layout.modes[T_P].label.x;
             assert((x - last_x) * direction > 0);
             last_x = x;
         }
@@ -792,7 +913,7 @@ static void test_physical_rocker_replays_binary_packets(void)
         rig_init(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_P, ZVP_DIAL_PP_OFF);
         /* Match the photo scene map after the stock AUTO check succeeds. */
         zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
-        zvp_mode_dial_default_scenes(scenes);
+        preset_scenes(scenes);
         scenes[ZVP_DIAL_AUTO].exposure_raw = ZVP_EXP_CODE_IAUTO;
         zvp_mode_dial_driver_set_scenes(&r.drv, scenes);
         rig_step(&r, 0u);
@@ -815,7 +936,7 @@ static void test_physical_rocker_replays_binary_packets(void)
             assert(r.drv.dial.position_mdeg * direction == (int32_t)(now - 9u) * 90);
         }
         assert(r.drv.dial.detents == 3);
-        assert(r.drv.dial.candidate == (direction > 0 ? ZVP_DIAL_M : ZVP_DIAL_MEMORY_2));
+        assert(r.drv.dial.candidate == (direction > 0 ? T_M : T_2));
         uint32_t release = zvp_input_process_key(&st, main, false, 1280u);
         assert(release == (ZVP_ACT_CONSUME_SYS | action));
         assert(zvp_mode_dial_queue_rocker(&r.queue, direction, false, 1280u));
@@ -837,7 +958,7 @@ static void test_late_rocker_release_keeps_the_snap_visible(void)
     assert(zvp_mode_dial_queue_rocker(&r.queue, 1, false, 420u));
     rig_step(&r, 640u);
     int32_t first = zvp_mode_dial_rotation(&r.drv.dial, 640u);
-    assert(r.drv.dial.candidate == ZVP_DIAL_A && first > 27000 && first < 31500);
+    assert(r.drv.dial.candidate == T_A && first > 27000 && first < 31500);
     int32_t next = zvp_mode_dial_rotation(&r.drv.dial, 690u);
     assert(next > first && next < 45000);
     assert(zvp_mode_dial_rotation(&r.drv.dial, 880u) == 45000);
@@ -1002,7 +1123,7 @@ static bool route_pulse(rig_t *r, uint32_t code, int32_t speed, uint64_t at)
 static void set_iauto(rig_t *r)
 {
     zvp_mode_dial_scene_t scenes[ZVP_DIAL_MODE_COUNT];
-    zvp_mode_dial_default_scenes(scenes);
+    preset_scenes(scenes);
     scenes[ZVP_DIAL_AUTO].exposure_raw = ZVP_EXP_CODE_IAUTO;
     zvp_mode_dial_driver_set_scenes(&r->drv, scenes);
 }
@@ -1018,8 +1139,8 @@ static void test_physical_dial_pulses(void)
     /* A camera menu trace: nine steps, each followed by a neutral packet. */
     static const int32_t speeds[] = {-22, -22, 22, 22, 22, 22, -22, -22, -22};
     static const zvp_mode_dial_mode_t expected[] = {
-        ZVP_DIAL_AUTO, ZVP_DIAL_MEMORY_3, ZVP_DIAL_AUTO, ZVP_DIAL_P, ZVP_DIAL_A,
-        ZVP_DIAL_S, ZVP_DIAL_A, ZVP_DIAL_P, ZVP_DIAL_AUTO
+        ZVP_DIAL_AUTO, T_3, ZVP_DIAL_AUTO, T_P, T_A,
+        T_S, T_A, T_P, ZVP_DIAL_AUTO
     };
     static const int pp_after[] = {0, 0, 1, 2, 3, 4, 3, 2, 1};
     assert(!zvp_input_wheel_step(ZVP_KEY_ZOOM_T, 1));
@@ -1056,7 +1177,7 @@ static void test_physical_dial_pulses(void)
             rig_step(&r, now + 5);
             if (pp) {
                 /* The strip stops at OFF; the disc stays on P. */
-                assert(r.drv.dial.candidate == ZVP_DIAL_P && r.drv.dial.detents == 0);
+                assert(r.drv.dial.candidate == T_P && r.drv.dial.detents == 0);
                 assert(zvp_mode_dial_pp_value(&r.drv.dial) == pp_after[j]);
             } else {
                 assert(r.drv.dial.candidate == expected[j] && r.drv.dial.detents == j + 1);
@@ -1120,7 +1241,7 @@ static void test_wheel_slide_frames(void)
                 rig_step(&r, t);
                 const zvp_mode_dial_t *d = &r.drv.dial;
                 int32_t pos = pp ? zvp_mode_dial_pp_position(d, t) : zvp_mode_dial_rotation(d, t);
-                assert(d->candidate == (pp ? ZVP_DIAL_P : ZVP_DIAL_A));
+                assert(d->candidate == (pp ? T_P : T_A));
                 assert(zvp_mode_dial_pp_value(d) == (int)pp);
                 assert(pos > prev && pos <= goal);
                 assert((pos - prev) * 10 <= goal * 4);
@@ -1181,7 +1302,7 @@ static void test_pp_strip(void)
     /* PP alone, in M: no exposure write. */
     rig_init(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_M, 3);
     open_center(&r, 0);
-    assert(r.drv.dial.candidate == ZVP_DIAL_M && zvp_mode_dial_pp_enabled(&r.drv.dial));
+    assert(r.drv.dial.candidate == T_M && zvp_mode_dial_pp_enabled(&r.drv.dial));
     assert(r.drv.dial.pp_actual == 3 && zvp_mode_dial_pp_position(&r.drv.dial, 1) == 3000);
     pp_turn(&r, 1, 20);
     pp_turn(&r, 1, 40);
@@ -1203,7 +1324,7 @@ static void test_pp_strip(void)
     open_center(&r, 0);
     mode_turn(&r, 1, 20);
     pp_turn(&r, 4, 40);
-    assert(r.drv.dial.candidate == ZVP_DIAL_A && zvp_mode_dial_pp_value(&r.drv.dial) == 4);
+    assert(r.drv.dial.candidate == T_A && zvp_mode_dial_pp_value(&r.drv.dial) == 4);
     confirm_at(&r, 300);
     assert(r.out.confirmed && r.cam.raw == ZVP_EXP_RAW_A && r.cam.pp == 4);
     assert(r.cam.writes == 1 && r.cam.pp_writes == 1);
@@ -1212,25 +1333,25 @@ static void test_pp_strip(void)
     rig_init(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_P, 2);
     open_center(&r, 0);
     mode_turn(&r, -1, 20); /* AUTO is not writable here: P -> 3 */
-    assert(r.drv.dial.candidate == ZVP_DIAL_MEMORY_3 && zvp_mode_dial_pp_value(&r.drv.dial) == 8);
+    assert(r.drv.dial.candidate == T_3 && zvp_mode_dial_pp_value(&r.drv.dial) == 8);
     assert(zvp_mode_dial_pp_enabled(&r.drv.dial));
     rig_step(&r, 400);
     assert(zvp_mode_dial_pp_position(&r.drv.dial, 400) == 8000);
     pp_turn(&r, -1, 420);
-    assert(r.drv.dial.candidate == ZVP_DIAL_M && r.drv.dial.pp_user == 7);
+    assert(r.drv.dial.candidate == T_M && r.drv.dial.pp_user == 7);
     assert(zvp_mode_dial_pp_value(&r.drv.dial) == 7);
     confirm_at(&r, 900);
     assert(r.out.confirmed && r.cam.raw == ZVP_EXP_RAW_M && r.cam.pp == 7);
-    assert(r.drv.dial.actual == ZVP_DIAL_M);
+    assert(r.drv.dial.actual == T_M);
 
     /* Passing a numbered detent shows its PP, then the turned PP comes back. */
     rig_init(&r, ZVP_DIAL_CATEGORY_STILL, ZVP_EXP_RAW_P, 2);
     open_center(&r, 0);
     pp_turn(&r, 1, 20);
     mode_turn(&r, -1, 40);
-    assert(r.drv.dial.candidate == ZVP_DIAL_MEMORY_3 && zvp_mode_dial_pp_value(&r.drv.dial) == 8);
+    assert(r.drv.dial.candidate == T_3 && zvp_mode_dial_pp_value(&r.drv.dial) == 8);
     mode_turn(&r, 1, 60);
-    assert(r.drv.dial.candidate == ZVP_DIAL_P && zvp_mode_dial_pp_value(&r.drv.dial) == 3);
+    assert(r.drv.dial.candidate == T_P && zvp_mode_dial_pp_value(&r.drv.dial) == 3);
     confirm_at(&r, 300);
     assert(r.cam.raw == ZVP_EXP_RAW_P && r.cam.pp == 3 && !r.cam.writes && r.cam.pp_writes == 1);
 
@@ -1239,7 +1360,7 @@ static void test_pp_strip(void)
     open_center(&r, 0);
     pp_turn(&r, 3, 20);
     mode_turn(&r, -2, 40); /* P -> 3 -> 2 */
-    assert(r.drv.dial.candidate == ZVP_DIAL_MEMORY_2 && zvp_mode_dial_pp_value(&r.drv.dial) == 7);
+    assert(r.drv.dial.candidate == T_2 && zvp_mode_dial_pp_value(&r.drv.dial) == 7);
     confirm_at(&r, 300);
     assert(r.cam.raw == ZVP_EXP_RAW_M && r.cam.pp == 7);
 
@@ -1384,19 +1505,19 @@ static void test_wheel_selection_and_cancel(void)
     assert(!r.out.visible);
     push(&r, ZVP_DIAL_EV_OPEN_WHEEL, 20);
     rig_step(&r, 20);
-    assert(r.out.visible && r.drv.dial.wheel && r.drv.dial.candidate == ZVP_DIAL_P);
+    assert(r.out.visible && r.drv.dial.wheel && r.drv.dial.candidate == T_P);
     assert(zvp_mode_dial_queue_wheel(&r.queue, 1, 30));
     rig_step(&r, 64);
     int32_t pos = zvp_mode_dial_rotation(&r.drv.dial, 64);
-    assert(pos > 0 && pos < ZVP_DIAL_STEP_MDEG && r.drv.dial.candidate == ZVP_DIAL_A);
+    assert(pos > 0 && pos < ZVP_DIAL_STEP_MDEG && r.drv.dial.candidate == T_A);
     assert(zvp_mode_dial_queue_wheel(&r.queue, -1, 64));
     rig_step(&r, 64);
     assert(zvp_mode_dial_rotation(&r.drv.dial, 64) == pos);
-    assert(r.drv.dial.candidate == ZVP_DIAL_P);
+    assert(r.drv.dial.candidate == T_P);
     assert(zvp_mode_dial_queue_wheel(&r.queue, 3, 100));
     assert(zvp_mode_dial_queue_wheel(&r.queue, -1, 101));
     rig_step(&r, 1700);
-    assert(r.drv.dial.candidate == ZVP_DIAL_S && !r.cam.writes && !r.cam.pp_writes);
+    assert(r.drv.dial.candidate == T_S && !r.cam.writes && !r.cam.pp_writes);
     push(&r, ZVP_DIAL_EV_CONFIRM, 1800);
     rig_step(&r, 1800);
     assert(r.cam.writes == 1 && r.cam.raw == ZVP_EXP_RAW_S && !r.drv.dial.wheel);
@@ -1410,7 +1531,7 @@ static void test_wheel_selection_and_cancel(void)
     push(&r, ZVP_DIAL_EV_OPEN_WHEEL, 10);
     assert(zvp_mode_dial_queue_wheel(&r.queue, -1, 20));
     rig_step(&r, 220);
-    assert(r.drv.dial.candidate == ZVP_DIAL_MEMORY_3);
+    assert(r.drv.dial.candidate == T_3);
     push(&r, ZVP_DIAL_EV_CANCEL, 250);
     rig_step(&r, 270);
     assert(!r.out.visible && !r.cam.writes && !r.cam.pp_writes);
@@ -1438,6 +1559,8 @@ int main(void)
     test_rocker_cancel_and_lost_release();
     test_libm_free_trig_matches_libm();
     test_raw_mapping_and_scenes();
+    test_memory_recall();
+    test_stock_only_modes();
     test_queue_order_overflow_and_actions();
     test_reading_places_camera_state();
     test_presets_and_plain_m_in_each_category();

@@ -13,7 +13,7 @@ const phases = ["待机", "候选档", "应用中", "已生效", "未生效"];
 const categoryLabels = {still: "照片", movie: "视频", sq: "S&Q"};
 const events = [];
 const held = new Map();
-const state = {phase: 0, movie: 0, active: "P", candidate: "?", detents: 0, size: 0};
+const state = {phase: 0, movie: 0, active: "A", candidate: "?", detents: 0, size: 0};
 let available = false;
 let sampling = false;
 let sampleTimer;

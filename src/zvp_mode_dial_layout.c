@@ -81,7 +81,7 @@ bool zvp_mode_dial_layout(const zvp_mode_dial_t *dial, uint64_t now_ms,
         mark->present = true;
         mark->writable = (dial->writable & ZVP_DIAL_MODE_BIT(mode)) != 0;
         mark->selected = mark->writable && mode == (unsigned)dial->candidate;
-        mark->active = mode == (unsigned)dial->actual;
+        mark->active = dial->exact && mode == (unsigned)dial->actual;
         mark->angle_mdeg = angle;
         mark->label = rounded_point(layout->center, layout->radius * 70 / 100, x, y);
         mark->marker = rounded_point(layout->center, layout->radius * 43 / 100, x, y);
