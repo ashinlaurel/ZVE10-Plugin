@@ -2298,7 +2298,9 @@ static bool recall_resolve(void)
     void *dtor = recall_sym("_ZN14CmnViewExpModeD1Ev");
     void *change = recall_sym("_ZN14CmnViewExpMode18changeShootingModeEh");
     void *open_next = recall_sym("_ZN14CmnViewExpMode20openNextShootingViewEv");
-    void *info = recall_sym("_ZN22CameraProfileServiceIf12get_listInfoEhPNS_8ListInfoE");
+    /* viewUnified2.so only imports this one, from a library it does not name as needed:
+     * its own handle cannot find it, the whole process can. We do not wrap it. */
+    void *info = zvp_hal_find_sym("_ZN22CameraProfileServiceIf12get_listInfoEhPNS_8ListInfoE", NULL);
     bool ok = vb != 0u && s_expmode.pp_set && s_expmode.read_category &&
               ctor == (void *)(vb + 0x6d1a5du) && dtor == (void *)(vb + 0x6d1a77u) &&
               change == (void *)(vb + 0x6d2b05u) && open_next == (void *)(vb + 0x6d2625u);
