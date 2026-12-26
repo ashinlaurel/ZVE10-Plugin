@@ -1347,9 +1347,9 @@ static void enc_grow(enc_out_t *o, size_t add)
     o->cap = ncap;
 }
 
-static void enc_put_byte(enc_out_t *o, uint8_t b)
+static inline void enc_put_byte(enc_out_t *o, uint8_t b)
 {
-    enc_grow(o, 1u);
+    if (o->len >= o->cap) enc_grow(o, 1u);
     if (o->err) return;
     o->buf[o->len++] = b;
 }
@@ -1387,13 +1387,8 @@ static void enc_flush_bits(enc_out_t *o)
 
 static int enc_bit_category(int v)
 {
-    int av = v < 0 ? -v : v;
-    int c = 0;
-    while (av) {
-        c++;
-        av >>= 1;
-    }
-    return c;
+    unsigned av = (unsigned)(v < 0 ? -v : v);
+    return av ? 32 - __builtin_clz(av) : 0;
 }
 
 static void enc_emit_huff(enc_out_t *o, const enc_huff_t *t, uint8_t sym)
@@ -1407,19 +1402,20 @@ static void enc_emit_huff(enc_out_t *o, const enc_huff_t *t, uint8_t sym)
 
 static void enc_encode_block(enc_out_t *o,
                              const enc_huff_t *dc_t, const enc_huff_t *ac_t,
-                             const uint8_t qt_nat[64], int32_t *prev_dc,
-                             const int32_t block[64])
+                             const uint8_t qt_nat[64], const uint32_t qr_nat[64],
+                             int32_t *prev_dc, const int32_t block[64])
 {
     int32_t dct[64];
     enc_fdct(block, dct);
     int32_t qzz[64];
     for (int k = 0; k < 64; ++k) {
         int idx = k_zigzag[k];
-        int32_t q = (int32_t)qt_nat[idx];
+        /* The CPU has no divide. n * (2^20/q + 1) >> 20 is n / q for n < 4096, q < 256. */
+        uint32_t half = qt_nat[idx] / 2u;
         int32_t v = dct[idx];
         int32_t lv;
-        if (v >= 0) lv = (v + q / 2) / q;
-        else lv = -((-v + q / 2) / q);
+        if (v >= 0) lv = (int32_t)((((uint32_t)v + half) * qr_nat[idx]) >> 20);
+        else lv = -(int32_t)((((uint32_t)-v + half) * qr_nat[idx]) >> 20);
         if (lv > 1023) lv = 1023;
         if (lv < -1023) lv = -1023;
         qzz[k] = lv;
@@ -1532,6 +1528,196 @@ static void enc_make_chroma_block(const uint8_t *rgb, int w, int h,
     }
 }
 
+/* 422 only: one MCU (16x8) that lies fully inside the picture. Same results as
+ * enc_make_y_block / enc_make_chroma_block. */
+static void enc_make_mcu422(const uint8_t *rgb, int w, int bx,
+                            int32_t y0[64], int32_t y1[64], int32_t cb[64], int32_t cr[64])
+{
+    const uint8_t *row = rgb + (size_t)bx * 3u;
+    for (int j = 0; j < 8; ++j, row += (size_t)w * 3u) {
+        const uint8_t *p = row;
+        int32_t *yy = y0 + j * 8;
+        for (int i = 0; i < 8; ++i, p += 6) {
+            if (i == 4) yy = y1 + j * 8 - 8;
+            const int r0 = p[0], g0 = p[1], b0 = p[2], r1 = p[3], g1 = p[4], b1 = p[5];
+            yy[i * 2] = ((77 * r0 + 150 * g0 + 29 * b0 + 128) >> 8) - 128;
+            yy[i * 2 + 1] = ((77 * r1 + 150 * g1 + 29 * b1 + 128) >> 8) - 128;
+            const int r = (r0 + r1) >> 1, g = (g0 + g1) >> 1, b = (b0 + b1) >> 1;
+            const int u = (-43 * r - 85 * g + 128 * b + 128) >> 8;
+            const int v = (128 * r - 107 * g - 21 * b + 128) >> 8;
+            cb[j * 8 + i] = u > 127 ? 127 : u;
+            cr[j * 8 + i] = v > 127 ? 127 : v;
+        }
+    }
+}
+
+struct zvp_dexp_enc {
+    enc_out_t o;
+    int w;
+    int h;
+    int y;
+    bool is422;
+    uint8_t qt_l[64], qt_c[64];
+    uint32_t qr_l[64], qr_c[64];
+    enc_huff_t dc_l, ac_l, dc_c, ac_c;
+    int32_t prev_y, prev_cb, prev_cr;
+};
+
+void zvp_dexp_enc_free(zvp_dexp_enc_t *e)
+{
+    if (!e) return;
+    free(e->o.buf);
+    free(e);
+}
+
+zvp_dexp_enc_t *zvp_dexp_enc_begin(int w, int h, int quality, int subsample,
+                                   const uint8_t *exif_app1, size_t exif_len, size_t reserve)
+{
+    if (w <= 0 || h <= 0) return NULL;
+    zvp_dexp_enc_t *e = (zvp_dexp_enc_t *)calloc(1u, sizeof(*e));
+    if (!e) return NULL;
+    e->w = w;
+    e->h = h;
+    const bool is422 = subsample == 422;
+    e->is422 = is422;
+    uint8_t *const qt_l = e->qt_l, *const qt_c = e->qt_c;
+    enc_quant_table(k_qt_luma, quality, qt_l);
+    enc_quant_table(k_qt_chroma, quality, qt_c);
+    for (int i = 0; i < 64; ++i) {
+        e->qr_l[i] = (1u << 20) / qt_l[i] + 1u;
+        e->qr_c[i] = (1u << 20) / qt_c[i] + 1u;
+    }
+    enc_huff_build(&e->dc_l, k_dc_luma_bits, k_dc_luma_vals, 12);
+    enc_huff_build(&e->dc_c, k_dc_chroma_bits, k_dc_chroma_vals, 12);
+    enc_huff_build(&e->ac_l, k_ac_luma_bits, k_ac_luma_vals, 162);
+    enc_huff_build(&e->ac_c, k_ac_chroma_bits, k_ac_chroma_vals, 162);
+
+    enc_out_t *o = &e->o;
+    if (reserve < 65536u) reserve = 65536u;
+    o->buf = (uint8_t *)malloc(reserve);
+    if (!o->buf) {
+        free(e);
+        return NULL;
+    }
+    o->cap = reserve;
+
+    enc_put_byte(o, 0xFFu); enc_put_byte(o, 0xD8u); /* SOI */
+    if (exif_app1 && exif_len > 0u) {
+        if (exif_len > 65533u) exif_len = 65533u;
+        enc_put_byte(o, 0xFFu); enc_put_byte(o, 0xE1u);
+        enc_put_u16(o, (uint16_t)(exif_len + 2u));
+        enc_grow(o, exif_len);
+        if (!o->err) {
+            memcpy(o->buf + o->len, exif_app1, exif_len);
+            o->len += exif_len;
+        }
+    }
+    /* DQT: 2 张 8-bit 表，按 zigzag 顺序 */
+    enc_put_byte(o, 0xFFu); enc_put_byte(o, 0xDBu);
+    enc_put_u16(o, 132u);
+    enc_put_byte(o, 0x00u);
+    for (int k = 0; k < 64; ++k) enc_put_byte(o, qt_l[k_zigzag[k]]);
+    enc_put_byte(o, 0x01u);
+    for (int k = 0; k < 64; ++k) enc_put_byte(o, qt_c[k_zigzag[k]]);
+
+    /* SOF0 */
+    enc_put_byte(o, 0xFFu); enc_put_byte(o, 0xC0u);
+    enc_put_u16(o, 17u);
+    enc_put_byte(o, 8u);
+    enc_put_u16(o, (uint16_t)h);
+    enc_put_u16(o, (uint16_t)w);
+    enc_put_byte(o, 3u);
+    enc_put_byte(o, 1u);
+    enc_put_byte(o, is422 ? 0x21u : 0x22u);
+    enc_put_byte(o, 0u);
+    enc_put_byte(o, 2u);
+    enc_put_byte(o, 0x11u);
+    enc_put_byte(o, 1u);
+    enc_put_byte(o, 3u);
+    enc_put_byte(o, 0x11u);
+    enc_put_byte(o, 1u);
+
+    /* DHT: DC0/AC0/DC1/AC1 */
+    size_t dht_len = 2u + 4u * 17u + 12u + 162u + 12u + 162u;
+    enc_put_byte(o, 0xFFu); enc_put_byte(o, 0xC4u);
+    enc_put_u16(o, (uint16_t)dht_len);
+    enc_put_byte(o, 0x00u);
+    for (int i = 1; i <= 16; ++i) enc_put_byte(o, k_dc_luma_bits[i]);
+    for (int i = 0; i < 12; ++i) enc_put_byte(o, k_dc_luma_vals[i]);
+    enc_put_byte(o, 0x10u);
+    for (int i = 1; i <= 16; ++i) enc_put_byte(o, k_ac_luma_bits[i]);
+    for (int i = 0; i < 162; ++i) enc_put_byte(o, k_ac_luma_vals[i]);
+    enc_put_byte(o, 0x01u);
+    for (int i = 1; i <= 16; ++i) enc_put_byte(o, k_dc_chroma_bits[i]);
+    for (int i = 0; i < 12; ++i) enc_put_byte(o, k_dc_chroma_vals[i]);
+    enc_put_byte(o, 0x11u);
+    for (int i = 1; i <= 16; ++i) enc_put_byte(o, k_ac_chroma_bits[i]);
+    for (int i = 0; i < 162; ++i) enc_put_byte(o, k_ac_chroma_vals[i]);
+
+    /* SOS */
+    enc_put_byte(o, 0xFFu); enc_put_byte(o, 0xDAu);
+    enc_put_u16(o, 12u);
+    enc_put_byte(o, 3u);
+    enc_put_byte(o, 1u); enc_put_byte(o, 0x00u);
+    enc_put_byte(o, 2u); enc_put_byte(o, 0x11u);
+    enc_put_byte(o, 3u); enc_put_byte(o, 0x11u);
+    enc_put_byte(o, 0u); enc_put_byte(o, 63u); enc_put_byte(o, 0u);
+
+    if (o->err) {
+        zvp_dexp_enc_free(e);
+        return NULL;
+    }
+    return e;
+}
+
+int zvp_dexp_enc_rows(zvp_dexp_enc_t *e, const uint8_t *rgb, int rows)
+{
+    if (!e || !rgb) return -EINVAL;
+    const int mcu_h = e->is422 ? 8 : 16;
+    const int w = e->w;
+    /* Whole MCU rows; only the last call may bring fewer. */
+    if (rows <= 0 || rows > e->h - e->y || (rows % mcu_h != 0 && rows != e->h - e->y)) return -EINVAL;
+    enc_out_t *o = &e->o;
+    int32_t yblk[4][64], cbblk[64], crblk[64];
+    const int ny = e->is422 ? 2 : 4;
+    for (int my = 0; my < rows && !o->err; my += mcu_h) {
+        for (int mx = 0; mx < w && !o->err; mx += 16) {
+            if (e->is422 && mx + 16 <= w && my + 8 <= rows) {
+                enc_make_mcu422(rgb + (size_t)my * (size_t)w * 3u, w, mx, yblk[0], yblk[1], cbblk, crblk);
+            } else {
+                for (int k = 0; k < ny; ++k) {
+                    enc_make_y_block(rgb, w, rows, mx + (k & 1) * 8, my + (k >> 1) * 8, yblk[k]);
+                }
+                enc_make_chroma_block(rgb, w, rows, mx, my, 2, e->is422 ? 1 : 2, true, cbblk);
+                enc_make_chroma_block(rgb, w, rows, mx, my, 2, e->is422 ? 1 : 2, false, crblk);
+            }
+            for (int k = 0; k < ny; ++k) {
+                enc_encode_block(o, &e->dc_l, &e->ac_l, e->qt_l, e->qr_l, &e->prev_y, yblk[k]);
+            }
+            enc_encode_block(o, &e->dc_c, &e->ac_c, e->qt_c, e->qr_c, &e->prev_cb, cbblk);
+            enc_encode_block(o, &e->dc_c, &e->ac_c, e->qt_c, e->qr_c, &e->prev_cr, crblk);
+        }
+    }
+    e->y += rows;
+    if (e->y >= e->h) {
+        enc_flush_bits(o);
+        enc_put_byte(o, 0xFFu);
+        enc_put_byte(o, 0xD9u); /* EOI */
+    }
+    return o->err;
+}
+
+const uint8_t *zvp_dexp_enc_data(const zvp_dexp_enc_t *e, size_t *len)
+{
+    if (len) *len = e ? e->o.len : 0u;
+    return e ? e->o.buf : NULL;
+}
+
+void zvp_dexp_enc_drain(zvp_dexp_enc_t *e)
+{
+    if (e) e->o.len = 0u;
+}
+
 int zvp_dexp_encode_jpeg(const uint8_t *rgb, int w, int h, int quality, int subsample,
                          const uint8_t *exif_app1, size_t exif_len,
                          uint8_t **out_jpg, size_t *out_len)
@@ -1540,122 +1726,18 @@ int zvp_dexp_encode_jpeg(const uint8_t *rgb, int w, int h, int quality, int subs
     *out_jpg = NULL;
     *out_len = 0u;
     if (!rgb || w <= 0 || h <= 0) return -EINVAL;
-    bool is422 = (subsample == 422);
-    int mcu_w = 16;
-    int mcu_h = is422 ? 8 : 16;
-    int y_blocks_x = 2;
-    int y_blocks_y = is422 ? 1 : 2;
-
-    uint8_t qt_l[64], qt_c[64];
-    enc_quant_table(k_qt_luma, quality, qt_l);
-    enc_quant_table(k_qt_chroma, quality, qt_c);
-    enc_huff_t dc_l, ac_l, dc_c, ac_c;
-    enc_huff_build(&dc_l, k_dc_luma_bits, k_dc_luma_vals, 12);
-    enc_huff_build(&dc_c, k_dc_chroma_bits, k_dc_chroma_vals, 12);
-    enc_huff_build(&ac_l, k_ac_luma_bits, k_ac_luma_vals, 162);
-    enc_huff_build(&ac_c, k_ac_chroma_bits, k_ac_chroma_vals, 162);
-
-    enc_out_t o;
-    memset(&o, 0, sizeof(o));
-    {
-        size_t est = ((size_t)w * (size_t)h) / 2u;
-        if (est < 65536u) est = 65536u;
-        if (est > 2u * 1024u * 1024u) est = 2u * 1024u * 1024u;
-        uint8_t *init_buf = (uint8_t *)malloc(est);
-        if (init_buf) {
-            o.buf = init_buf;
-            o.cap = est;
-        }
+    size_t est = ((size_t)w * (size_t)h) / 2u;
+    if (est > 2u * 1024u * 1024u) est = 2u * 1024u * 1024u;
+    zvp_dexp_enc_t *e = zvp_dexp_enc_begin(w, h, quality, subsample, exif_app1, exif_len, est);
+    if (!e) return -ENOMEM;
+    const int rc = zvp_dexp_enc_rows(e, rgb, h);
+    if (rc == 0) {
+        *out_jpg = e->o.buf;
+        *out_len = e->o.len;
+        e->o.buf = NULL;
     }
-
-    enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xD8u); /* SOI */
-    if (exif_app1 && exif_len > 0u) {
-        if (exif_len > 65533u) exif_len = 65533u;
-        enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xE1u);
-        enc_put_u16(&o, (uint16_t)(exif_len + 2u));
-        enc_grow(&o, exif_len);
-        if (!o.err) {
-            memcpy(o.buf + o.len, exif_app1, exif_len);
-            o.len += exif_len;
-        }
-    }
-    /* DQT: 2 张 8-bit 表，按 zigzag 顺序 */
-    enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xDBu);
-    enc_put_u16(&o, 132u);
-    enc_put_byte(&o, 0x00u);
-    for (int k = 0; k < 64; ++k) enc_put_byte(&o, qt_l[k_zigzag[k]]);
-    enc_put_byte(&o, 0x01u);
-    for (int k = 0; k < 64; ++k) enc_put_byte(&o, qt_c[k_zigzag[k]]);
-
-    /* SOF0 */
-    enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xC0u);
-    enc_put_u16(&o, 17u);
-    enc_put_byte(&o, 8u);
-    enc_put_u16(&o, (uint16_t)h);
-    enc_put_u16(&o, (uint16_t)w);
-    enc_put_byte(&o, 3u);
-    enc_put_byte(&o, 1u);
-    enc_put_byte(&o, is422 ? 0x21u : 0x22u);
-    enc_put_byte(&o, 0u);
-    enc_put_byte(&o, 2u);
-    enc_put_byte(&o, 0x11u);
-    enc_put_byte(&o, 1u);
-    enc_put_byte(&o, 3u);
-    enc_put_byte(&o, 0x11u);
-    enc_put_byte(&o, 1u);
-
-    /* DHT: DC0/AC0/DC1/AC1 */
-    size_t dht_len = 2u + 4u * 17u + 12u + 162u + 12u + 162u;
-    enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xC4u);
-    enc_put_u16(&o, (uint16_t)dht_len);
-    enc_put_byte(&o, 0x00u);
-    for (int i = 1; i <= 16; ++i) enc_put_byte(&o, k_dc_luma_bits[i]);
-    for (int i = 0; i < 12; ++i) enc_put_byte(&o, k_dc_luma_vals[i]);
-    enc_put_byte(&o, 0x10u);
-    for (int i = 1; i <= 16; ++i) enc_put_byte(&o, k_ac_luma_bits[i]);
-    for (int i = 0; i < 162; ++i) enc_put_byte(&o, k_ac_luma_vals[i]);
-    enc_put_byte(&o, 0x01u);
-    for (int i = 1; i <= 16; ++i) enc_put_byte(&o, k_dc_chroma_bits[i]);
-    for (int i = 0; i < 12; ++i) enc_put_byte(&o, k_dc_chroma_vals[i]);
-    enc_put_byte(&o, 0x11u);
-    for (int i = 1; i <= 16; ++i) enc_put_byte(&o, k_ac_chroma_bits[i]);
-    for (int i = 0; i < 162; ++i) enc_put_byte(&o, k_ac_chroma_vals[i]);
-
-    /* SOS */
-    enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xDAu);
-    enc_put_u16(&o, 12u);
-    enc_put_byte(&o, 3u);
-    enc_put_byte(&o, 1u); enc_put_byte(&o, 0x00u);
-    enc_put_byte(&o, 2u); enc_put_byte(&o, 0x11u);
-    enc_put_byte(&o, 3u); enc_put_byte(&o, 0x11u);
-    enc_put_byte(&o, 0u); enc_put_byte(&o, 63u); enc_put_byte(&o, 0u);
-
-    int32_t prev_y = 0, prev_cb = 0, prev_cr = 0;
-    int32_t yblk[64], cbblk[64], crblk[64];
-    for (int my = 0; my < h && !o.err; my += mcu_h) {
-        for (int mx = 0; mx < w && !o.err; mx += mcu_w) {
-            for (int by = 0; by < y_blocks_y && !o.err; ++by) {
-                for (int bx = 0; bx < y_blocks_x && !o.err; ++bx) {
-                    enc_make_y_block(rgb, w, h, mx + bx * 8, my + by * 8, yblk);
-                    enc_encode_block(&o, &dc_l, &ac_l, qt_l, &prev_y, yblk);
-                }
-            }
-            enc_make_chroma_block(rgb, w, h, mx, my, 2, is422 ? 1 : 2, true, cbblk);
-            enc_encode_block(&o, &dc_c, &ac_c, qt_c, &prev_cb, cbblk);
-            enc_make_chroma_block(rgb, w, h, mx, my, 2, is422 ? 1 : 2, false, crblk);
-            enc_encode_block(&o, &dc_c, &ac_c, qt_c, &prev_cr, crblk);
-        }
-    }
-    enc_flush_bits(&o);
-    enc_put_byte(&o, 0xFFu); enc_put_byte(&o, 0xD9u); /* EOI */
-
-    if (o.err || !o.buf) {
-        free(o.buf);
-        return o.err ? o.err : -ENOMEM;
-    }
-    *out_jpg = o.buf;
-    *out_len = o.len;
-    return 0;
+    zvp_dexp_enc_free(e);
+    return rc;
 }
 
 /* ============================================================================
@@ -1929,6 +2011,31 @@ static int dexp_probe_file_jpeg(zvp_dexp_ctx_t *ctx, const char *path, size_t of
     int rc = ctx->ops.read_sd_range(path, off, head, sizeof(head), &got);
     if (rc != 0 || got < 8u) return -1;
     if (!jpeg_probe_span(head, got, out_w, out_h)) return -1;
+    return 0;
+}
+
+int zvp_dexp_parse_head(const uint8_t *head, size_t len, zvp_dexp_jpeg_meta_t *out)
+{
+    if (!head || !out || len < 4u) return -EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->orientation = 1u;
+    jpeg_marker_info_t mi;
+    jpeg_walk_markers(head, len, 0u, &mi);
+    if (!mi.has_sof) return -EINVAL;
+    out->width = mi.width;
+    out->height = mi.height;
+    if (mi.has_app1 && mi.app1_offset + mi.app1_len <= len) {
+        out->has_app1 = true;
+        out->app1_offset = mi.app1_offset;
+        out->app1_len = mi.app1_len;
+        out->orientation = exif_orientation_from_payload(head + mi.app1_offset, mi.app1_len);
+    }
+    for (int i = 0; i < mi.mpf_count; ++i) { /* the largest one is the screen preview */
+        if (mi.mpf[i].size <= out->preview_len) continue;
+        out->has_preview = true;
+        out->preview_offset = mi.mpf[i].offset;
+        out->preview_len = mi.mpf[i].size;
+    }
     return 0;
 }
 

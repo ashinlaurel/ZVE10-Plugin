@@ -30,6 +30,15 @@ void zvp_pb_tag_note_open(const char *path, int mode, uint64_t now_ms)
     __sync_lock_release(&s_note.lock);
 }
 
+void zvp_pb_tag_last_open(char *out, size_t cap)
+{
+    if (!out || cap == 0u) return;
+    while (__sync_lock_test_and_set(&s_note.lock, 1)) {
+    }
+    snprintf(out, cap, "%s", s_note.path);
+    __sync_lock_release(&s_note.lock);
+}
+
 /* ---- names of files --------------------------------------------------------- */
 
 static char tag_low(char c)

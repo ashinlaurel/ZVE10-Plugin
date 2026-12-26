@@ -3,6 +3,7 @@
 #include "zvp_lut_grid.h"
 #include "zvp_core.h"
 #include "zvp_rec_button.h"
+#include "zvp_photo_edit.h"
 #include "zvp_abi.h"
 #if ZVP_FEAT_SOUND
 #include "zvp_sound.h"
@@ -12698,6 +12699,173 @@ static int recbtn_remove(const char *path)
     return 0;
 }
 
+#if ZVP_FEAT_PHOTO_EDIT
+/* A card in memory: "A:/..." names, whole files. */
+static struct { char name[96]; uint8_t *data; size_t len; } s_pe_files[8];
+static int s_pe_rename_mode;
+
+static int pe_t_find(const char *path)
+{
+    for (int i = 0; i < 8; ++i) {
+        if (s_pe_files[i].name[0] && strcmp(s_pe_files[i].name, path) == 0) return i;
+    }
+    return -1;
+}
+static int pe_t_read(const char *path, size_t off, void *buf, size_t n, size_t *got)
+{
+    const int i = pe_t_find(path);
+    *got = 0u;
+    if (i < 0) return -ENOENT;
+    if (off < s_pe_files[i].len) *got = s_pe_files[i].len - off < n ? s_pe_files[i].len - off : n;
+    memcpy(buf, s_pe_files[i].data + off, *got);
+    return 0;
+}
+static int pe_t_append(const char *dir, const char *path, const void *hdr, size_t hdr_len, const void *buf, size_t n)
+{
+    (void)dir;
+    (void)hdr;
+    (void)hdr_len;
+    int i = pe_t_find(path);
+    for (int k = 0; i < 0 && k < 8; ++k) {
+        if (!s_pe_files[k].name[0]) {
+            i = k;
+            snprintf(s_pe_files[k].name, sizeof(s_pe_files[k].name), "%s", path);
+        }
+    }
+    assert(i >= 0);
+    s_pe_files[i].data = (uint8_t *)realloc(s_pe_files[i].data, s_pe_files[i].len + n);
+    assert(s_pe_files[i].data);
+    memcpy(s_pe_files[i].data + s_pe_files[i].len, buf, n);
+    s_pe_files[i].len += n;
+    return 0;
+}
+static int pe_t_exists(const char *path) { return pe_t_find(path) >= 0; }
+static int pe_t_remove(const char *path)
+{
+    const int i = pe_t_find(path);
+    if (i < 0) return -ENOENT;
+    free(s_pe_files[i].data);
+    memset(&s_pe_files[i], 0, sizeof(s_pe_files[i]));
+    return 0;
+}
+static int pe_t_rename(const char *from, const char *to)
+{
+    const int i = pe_t_find(from);
+    if (s_pe_rename_mode != 0 || i < 0) return s_pe_rename_mode == 2 ? 0 : -1; /* 2: says yes, does nothing */
+    snprintf(s_pe_files[i].name, sizeof(s_pe_files[i].name), "%s", to);
+    return 0;
+}
+static int pe_t_wait(zvp_pe_ctx_t *pe, zvp_pe_job_t want)
+{
+    int rc = 0;
+    zvp_pe_job_t job = ZVP_PE_JOB_NONE;
+    for (int i = 0; i < 60000 && job == ZVP_PE_JOB_NONE; ++i) {
+        job = zvp_pe_take_done(pe, &rc);
+        if (job == ZVP_PE_JOB_NONE) usleep(1000);
+    }
+    assert(job == want);
+    return rc;
+}
+
+static void test_photo_edit(void)
+{
+    char path[ZVP_PE_PATH_MAX];
+    assert(zvp_pe_jpeg_path("A:/DCIM/100MSDCF/ZV_00001.ARW", path, sizeof(path)));
+    assert(strcmp(path, "A:/DCIM/100MSDCF/ZV_00001.JPG") == 0);
+    assert(!zvp_pe_jpeg_path("A:/PRIVATE/M4ROOT/CLIP/C0001.MP4", path, sizeof(path)));
+    assert(!zvp_pe_jpeg_path("", path, sizeof(path)));
+
+    /* Left half dark, right half light; wide enough to be decoded at 1/2. */
+    enum { W = 1610, H = 1070 };
+    uint8_t *rgb = (uint8_t *)malloc((size_t)W * H * 3u);
+    assert(rgb);
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) memset(rgb + ((size_t)y * W + (size_t)x) * 3u, x < W / 2 ? 50 : 200, 3u);
+    }
+    uint8_t *jpg = NULL;
+    size_t len = 0u;
+    assert(zvp_dexp_encode_jpeg(rgb, W, H, 94, 422, NULL, 0u, &jpg, &len) == 0);
+    free(rgb);
+    const char *src = "A:/DCIM/100MSDCF/ZV_00001.JPG";
+    assert(pe_t_append("", src, NULL, 0u, jpg, len) == 0);
+
+    static zvp_pe_ctx_t pe;
+    const zvp_pe_ops_t ops = { .read_range = pe_t_read, .append = pe_t_append, .exists = pe_t_exists,
+                               .remove = pe_t_remove, .rename = pe_t_rename };
+    assert(zvp_pe_init(&pe, &ops) == 0);
+    assert(zvp_pe_open(&pe, "A:/DCIM/100MSDCF/ZV_00002.JPG") == 0 && pe_t_wait(&pe, ZVP_PE_JOB_OPEN) != 0);
+    zvp_pe_close(&pe);
+    assert(zvp_pe_open(&pe, src) == 0 && pe_t_wait(&pe, ZVP_PE_JOB_OPEN) == 0);
+    const zvp_pe_photo_t *ph = pe.photo;
+    assert(ph && ph->w == W && ph->h == H && ph->orientation == 1);
+    /* The shrunk picture is the photo: every row, both sides of the edge. */
+    for (int y = 0; y < ph->fit_h; ++y) {
+        const uint8_t *row = ph->fit + (size_t)y * (size_t)ph->fit_w * 3u;
+        for (int x = 0; x < ph->fit_w; ++x) {
+            if (x > ph->fit_w / 2 - 8 && x < ph->fit_w / 2 + 8) continue;
+            assert(abs(row[x * 3 + 1] - (x < ph->fit_w / 2 ? 50 : 200)) <= 3);
+        }
+    }
+    assert(zvp_pe_zoom(&pe, W / 2, H / 2) == 0 && pe_t_wait(&pe, ZVP_PE_JOB_ZOOM) == 0 && ph->crop_ok);
+
+    /* Three saves: rename works, is refused, claims to work. */
+    zvp_pe_set_t set = { { 0 } };
+    assert(!zvp_pe_changes(&set));
+    set.v[ZVP_PE_SHADOWS] = 8;
+    set.v[ZVP_PE_GRAIN] = 5;
+    assert(zvp_pe_changes(&set));
+    static const char *const names[3] = { "EDT00001", "ED200001", "ED300001" };
+    for (s_pe_rename_mode = 0; s_pe_rename_mode < 3; ++s_pe_rename_mode) {
+        assert(zvp_pe_save(&pe, &set) == 0 && pe_t_wait(&pe, ZVP_PE_JOB_SAVE) == 0);
+        assert(strcmp(pe.saved, names[s_pe_rename_mode]) == 0);
+        snprintf(path, sizeof(path), "A:/DCIM/100MSDCF/%s.JPG", names[s_pe_rename_mode]);
+        const int i = pe_t_find(path);
+        assert(i >= 0 && s_pe_files[i].len > 1000u && s_pe_files[i].data[0] == 0xFFu &&
+               s_pe_files[i].data[s_pe_files[i].len - 1u] == 0xD9u);
+    }
+    s_pe_rename_mode = 0;
+    int files = 0;
+    for (int i = 0; i < 8; ++i) files += s_pe_files[i].name[0] != '\0';
+    assert(files == 4); /* no temporary file left */
+    const int o = pe_t_find(src);
+    assert(o >= 0 && s_pe_files[o].len == len && memcmp(s_pe_files[o].data, jpg, len) == 0);
+    zvp_pe_shutdown(&pe);
+    for (int i = 0; i < 8; ++i) {
+        if (s_pe_files[i].name[0]) (void)pe_t_remove(s_pe_files[i].name);
+    }
+    free(jpg);
+
+    /* Keys: holding REC in playback asks for the editor, a short press does nothing. */
+    zvp_input_state_t st;
+    zvp_input_init(&st, ZVP_KEY_C1_DEFAULT);
+    zvp_input_set_rec_custom_enabled(&st, true);
+    st.playback_active = true;
+    (void)zvp_input_process_key(&st, ZVP_KEY_MOVIE_REC, true, 1000u);
+    (void)zvp_input_process_key(&st, ZVP_KEY_MOVIE_REC, false, 1100u);
+    assert(st.rec_edit_seq == 0u && st.rec_press_seq == 0u);
+    (void)zvp_input_process_key(&st, ZVP_KEY_MOVIE_REC, true, 2000u);
+    (void)zvp_input_tick(&st, 2600u);
+    (void)zvp_input_process_key(&st, ZVP_KEY_MOVIE_REC, false, 2700u);
+    assert(st.rec_edit_seq == 1u && st.rec_hold_seq == 0u && st.rec_press_seq == 0u);
+    /* In the editor. */
+    st.lut_drawer_open = true;
+    st.photo_edit = true;
+    assert(zvp_input_process_key(&st, ZVP_KEY_FN, true, 3000u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, ZVP_KEY_FN, false, 3050u) == ZVP_ACT_CONSUME_SYS);
+    assert(st.edit_before_seq == 1u);
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_T, true, 3100u) == ZVP_ACT_CONSUME_SYS);
+    assert(zvp_input_process_key(&st, ZVP_KEY_ZOOM_T, false, 3150u) == ZVP_ACT_CONSUME_SYS);
+    assert(st.edit_zoom_seq == 1u && st.edit_zoom_in);
+    assert(zvp_input_process_key(&st, ZVP_KEY_PLAY, true, 3200u) & ZVP_ACT_NAV_UP);
+    (void)zvp_input_process_key(&st, ZVP_KEY_PLAY, false, 3250u);
+    assert(zvp_input_process_key(&st, 0x15010030u, true, 3300u) == ZVP_ACT_NONE); /* the shutter is the camera's */
+    (void)zvp_input_process_key(&st, ZVP_KEY_MOVIE_REC, true, 4000u);
+    (void)zvp_input_process_key(&st, ZVP_KEY_MOVIE_REC, false, 4100u);
+    assert(st.rec_press_seq == 1u && st.rec_edit_seq == 1u);
+    printf("  [OK] test_photo_edit\n");
+}
+#endif
+
 static void test_rec_button(void)
 {
     /* 1. 配置：缺失/损坏 -> 原厂录像键；保存后可读回；恢复出厂删除文件 */
@@ -12935,6 +13103,9 @@ int main(void)
     test_input_c1_and_flip();
     test_skip_sq_mode_remap();
     test_rec_button();
+#if ZVP_FEAT_PHOTO_EDIT
+    test_photo_edit();
+#endif
 #if ZVP_FEAT_HIRES
     test_movie_snapshot_persist_and_guard();
 #endif

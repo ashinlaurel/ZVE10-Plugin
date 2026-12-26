@@ -65,6 +65,10 @@
 #ifndef ZVP_FEAT_REC_LOCK
 #define ZVP_FEAT_REC_LOCK 1
 #endif
+/* Photo editor in playback: needs the drawer, the JPEG code and the playback path. */
+#ifndef ZVP_FEAT_PHOTO_EDIT
+#define ZVP_FEAT_PHOTO_EDIT (ZVP_FEAT_LUT && ZVP_FEAT_DOUBLE_EXP && ZVP_FEAT_FILTER_LOG && ZVP_FEAT_NATIVE_TOUCH)
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -487,6 +491,14 @@ typedef struct zvp_input_state {
     uint64_t rec_release_ms;
     volatile uint32_t rec_press_seq;
     volatile uint32_t rec_hold_seq;
+    /* Photo editor: a view of the drawer (lut_drawer_open is set too). */
+    bool              rec_in_playback;   /* this press began in playback */
+    volatile uint32_t rec_edit_seq;      /* REC held in playback */
+    volatile bool     photo_edit;
+    volatile uint32_t edit_before_seq;
+    volatile uint32_t edit_zoom_seq;
+    volatile bool     edit_zoom_in;
+    bool              edit_zoom_down;
 
     /* 变焦拨杆切换滤镜的待处理步数（负=上一个），由 UI 主线程取走 */
     volatile int32_t filter_step_delta;

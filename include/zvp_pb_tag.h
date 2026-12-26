@@ -80,6 +80,9 @@ typedef struct zvp_pb_tag_ctx {
 /* File-open hook, any thread: only copies the path. */
 void zvp_pb_tag_note_open(const char *path, int mode, uint64_t now_ms);
 
+/* The file last noted, "" if none. */
+void zvp_pb_tag_last_open(char *out, size_t cap);
+
 /* 0 = not a photo or video. Same key for JPG and RAW of one shot, for a clip and
  * its thumbnail, and for either card drive letter. */
 uint64_t zvp_pb_tag_key(const char *path);

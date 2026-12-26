@@ -600,6 +600,21 @@ int zvp_hal_remove_sd_file(const char *path)
     return rc;
 }
 
+int zvp_hal_rename_sd_file(const char *from, const char *to)
+{
+    typedef int (*fn_t)(const char *, const char *);
+    static fn_t s_fn;
+    if (!from || !from[0] || !to || !to[0]) return -EINVAL;
+    if (zvp_runtime_is_power_quiescing()) return -ESHUTDOWN;
+    if (!is_fsys_drive_path(from)) return rename(from, to) == 0 ? 0 : -(errno > 0 ? errno : EIO);
+    if (!s_fn) s_fn = (fn_t)resolve_libinfrafsys_sym("Fsys_Rename");
+    if (!s_fn) return -ENOSYS;
+    zvp_hal_fsys_io_lock();
+    const int rc = s_fn(from, to);
+    zvp_hal_fsys_io_unlock();
+    return rc;
+}
+
 static int fsys_write_buf(int fh, const void *buf, size_t len)
 {
     size_t done = 0u;

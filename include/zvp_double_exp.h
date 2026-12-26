@@ -290,6 +290,19 @@ int zvp_dexp_exif_parse_info(const uint8_t *app1_payload, size_t len,
 int zvp_dexp_encode_jpeg(const uint8_t *rgb, int w, int h, int quality, int subsample,
                          const uint8_t *exif_app1, size_t exif_len,
                          uint8_t **out_jpg, size_t *out_len);
+/* The same encoder fed from top to bottom, so a full-size picture never has to be
+ * in memory. Rows come in whole MCU rows (8 for 422, 16 for 420); only the last
+ * call may bring fewer. After each call take the bytes and drain. */
+typedef struct zvp_dexp_enc zvp_dexp_enc_t;
+zvp_dexp_enc_t *zvp_dexp_enc_begin(int w, int h, int quality, int subsample,
+                                   const uint8_t *exif_app1, size_t exif_len, size_t reserve);
+int zvp_dexp_enc_rows(zvp_dexp_enc_t *e, const uint8_t *rgb, int rows);
+const uint8_t *zvp_dexp_enc_data(const zvp_dexp_enc_t *e, size_t *len);
+void zvp_dexp_enc_drain(zvp_dexp_enc_t *e);
+void zvp_dexp_enc_free(zvp_dexp_enc_t *e);
+/* Size, EXIF and preview position from the first 128 KB of a file. The preview is
+ * where the file says it is; nothing there has been checked. */
+int zvp_dexp_parse_head(const uint8_t *head, size_t len, zvp_dexp_jpeg_meta_t *out);
 /* tjpgd 解码封装（scale 0..3 -> 1/1,1/2,1/4,1/8），返回 RGB888 缓冲区 */
 int zvp_dexp_decode_jpeg_rgb(const uint8_t *jpg, size_t len, int scale,
                              uint8_t **out_rgb, int *out_w, int *out_h);

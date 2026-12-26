@@ -340,6 +340,13 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);
 bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act_mask);
 void zvp_ui_overlay_lut_drawer_reset_state(void);
 void zvp_ui_lut_drawer_close(zvp_runtime_t *rt, const char *src);
+#if ZVP_FEAT_PHOTO_EDIT
+/* Photo editor, another view of the drawer (overlay_photo_edit.c). */
+void zvp_ui_edit_build(lv_obj_t *scr);
+void zvp_ui_edit_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);
+bool zvp_ui_edit_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t act);
+void zvp_ui_edit_tick(zvp_runtime_t *rt, uint64_t now_ms);
+#endif
 /* Quick panel, a view of the drawer (overlay_quick.c). */
 void zvp_ui_quick_build(lv_obj_t *scr);
 void zvp_ui_quick_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open);

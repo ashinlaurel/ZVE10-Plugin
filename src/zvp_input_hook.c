@@ -696,10 +696,43 @@ static void rec_fire_hold_if_due(zvp_input_state_t *st, uint64_t now_ms)
     if (st->rec_is_down && !st->rec_long_fired && now_ms >= st->rec_press_ms &&
         (now_ms - st->rec_press_ms) >= ZVP_C1_LONG_PRESS_MS) {
         st->rec_long_fired = true;
-        if (!st->rec_blocked) {
+        if (st->rec_in_playback) {
+            __atomic_add_fetch(&st->rec_edit_seq, 1u, __ATOMIC_RELEASE);
+        } else if (!st->rec_blocked) {
             __atomic_add_fetch(&st->rec_hold_seq, 1u, __ATOMIC_RELEASE);
         }
     }
+}
+
+/* Photo editor open: keys that mean something else there. False = as in the drawer. */
+static bool process_edit_key(zvp_input_state_t *st, uint32_t keycode, bool is_press, uint32_t *out)
+{
+    *out = ZVP_ACT_CONSUME_SYS;
+    switch (keycode) {
+    case ZVP_KEY_MENU:
+    case ZVP_KEY_LEGACY_MENU:
+    case ZVP_KEY_PLAY: /* leave the way Up does: unsaved changes are asked about */
+        if (is_press) *out |= ZVP_ACT_NAV_UP;
+        return true;
+    case ZVP_KEY_FN:
+        if (is_press && !st->fn_is_down) {
+            __atomic_add_fetch(&st->edit_before_seq, 1u, __ATOMIC_RELEASE);
+        }
+        st->fn_is_down = is_press;
+        st->fn_long_fired = true; /* never a long press */
+        return true;
+    default:
+        break;
+    }
+    if (zvp_input_is_zoom_keycode(keycode)) {
+        if (is_press && !st->edit_zoom_down) {
+            st->edit_zoom_in = keycode == ZVP_KEY_ZOOM_T || keycode == ZVP_KEY_ZOOM_T_AUX;
+            __atomic_add_fetch(&st->edit_zoom_seq, 1u, __ATOMIC_RELEASE);
+        }
+        st->edit_zoom_down = is_press;
+        return true;
+    }
+    return keycode == st->c1_keycode || keycode == ZVP_KEY_C1_DEFOCUS_AUX;
 }
 
 /* 自定义 REC 键：启用后任何界面都吞掉按下与松开，绝不启动录像；
@@ -710,8 +743,11 @@ static uint32_t process_rec_key(zvp_input_state_t *st, bool is_press, uint64_t n
         if (!st->rec_is_down) {
             st->rec_press_ms = now_ms;
             st->rec_long_fired = false;
-            st->rec_blocked = st->menu_visible || st->playback_active || st->native_ui_open ||
-                              st->mode_dial_visible || st->mode_dial_applying;
+            const bool editing = st->lut_drawer_open && st->photo_edit;
+            st->rec_blocked = st->menu_visible || st->mode_dial_visible || st->mode_dial_applying ||
+                              (!editing && (st->playback_active || st->native_ui_open));
+            st->rec_in_playback = st->playback_active && !st->menu_visible && !st->lut_drawer_open &&
+                                  !st->mode_dial_visible && !st->mode_dial_applying;
             st->rec_is_down = true;
         } else {
             rec_fire_hold_if_due(st, now_ms);
@@ -1147,6 +1183,13 @@ uint32_t zvp_input_process_key(zvp_input_state_t *st,
     /* 已接管的 REC 按下必须连同松开一并吃掉，即使中途改回原厂功能 */
     if (keycode == ZVP_KEY_MOVIE_REC && (st->rec_custom_enabled || st->rec_is_down)) {
         return process_rec_key(st, is_press, now_ms);
+    }
+
+    if (st->lut_drawer_open && st->photo_edit && !st->menu_visible) {
+        uint32_t edit_act = ZVP_ACT_NONE;
+        if (process_edit_key(st, keycode, is_press, &edit_act)) {
+            return edit_act;
+        }
     }
 
     /* 半按快门(S1)：仅关闭 C1 插件菜单，绝不关闭滤镜抽屉（否则滤镜选择会被误退出）。
@@ -1848,7 +1891,7 @@ uint32_t zvp_input_process_touch(zvp_input_state_t *st,
             if (!st->touch_pressed) {
                 bool in_ruler = st->lut_ruler_active &&
                                 y >= ZVP_LUT_PANEL_TOP;
-                st->drawer_swipe_watch_active = !in_ruler;
+                st->drawer_swipe_watch_active = !in_ruler && !st->photo_edit;
                 st->edge_start_x = x;
                 st->edge_start_y = y;
             } else if (st->drawer_swipe_watch_active) {

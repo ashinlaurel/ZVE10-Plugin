@@ -2544,6 +2544,24 @@ int zvp_bridge_init_pb_tag_ops(zvp_pb_tag_ops_t *out_ops)
 }
 #endif /* ZVP_FEAT_FILTER_LOG */
 
+#if ZVP_FEAT_PHOTO_EDIT
+int zvp_bridge_init_photo_edit_ops(zvp_pe_ops_t *out_ops)
+{
+    if (!out_ops) return -1;
+    memset(out_ops, 0, sizeof(*out_ops));
+#if !defined(ZVP_HOST_TEST)
+    out_ops->read_range = zvp_hal_read_sd_range;
+    out_ops->append     = zvp_hal_append_sd_file_hdr;
+    out_ops->exists     = zvp_hal_file_exists;
+    out_ops->remove     = zvp_hal_remove_sd_file;
+    out_ops->rename     = zvp_hal_rename_sd_file;
+    out_ops->free_mb    = zvp_hal_fsys_get_free_mb_drv;
+    out_ops->log_line   = flog_plat_log;
+#endif
+    return 0;
+}
+#endif
+
 #if ZVP_FEAT_REC_LOCK
 #if !defined(ZVP_HOST_TEST)
 typedef int (*zvp_rl_fn_get_i_t)(void);

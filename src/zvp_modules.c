@@ -1670,6 +1670,60 @@ static const zvp_module_t k_mod_rec_lock = {
 };
 #endif /* ZVP_FEAT_REC_LOCK */
 
+#if ZVP_FEAT_PHOTO_EDIT
+static int mod_photo_edit_init(zvp_runtime_t *rt, uint32_t c1_code)
+{
+    (void)c1_code;
+    zvp_pe_ops_t ops;
+    (void)zvp_bridge_init_photo_edit_ops(&ops);
+    rt->handled_rec_edit_seq = __atomic_load_n(&rt->input.rec_edit_seq, __ATOMIC_ACQUIRE);
+    return zvp_pe_init(&rt->photo_edit, &ops);
+}
+
+static bool mod_photo_edit_tick(zvp_runtime_t *rt, uint64_t now_ms,
+                                bool *out_need_ui_refresh, bool *out_need_overlay_sync)
+{
+    (void)now_ms;
+    (void)out_need_ui_refresh;
+    (void)out_need_overlay_sync;
+    zvp_pe_tick(&rt->photo_edit);
+    const uint32_t seq = __atomic_load_n(&rt->input.rec_edit_seq, __ATOMIC_ACQUIRE);
+    if (seq == rt->handled_rec_edit_seq) {
+        return false;
+    }
+    rt->handled_rec_edit_seq = seq;
+    if (rt->guard_cleared && !rt->input.menu_visible && !zvp_runtime_is_power_quiescing()) {
+        zvp_ui_edit_request(rt);
+    }
+    return false;
+}
+
+static bool mod_photo_edit_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
+{
+    (void)now_ms;
+    return __atomic_load_n(&rt->input.rec_edit_seq, __ATOMIC_ACQUIRE) != rt->handled_rec_edit_seq;
+}
+
+static void mod_photo_edit_power_quiesce(zvp_runtime_t *rt)
+{
+    zvp_pe_cancel(&rt->photo_edit);
+}
+
+static void mod_photo_edit_shutdown(zvp_runtime_t *rt)
+{
+    zvp_pe_shutdown(&rt->photo_edit);
+}
+
+static const zvp_module_t k_mod_photo_edit = {
+    .name             = "photo_edit",
+    .init             = mod_photo_edit_init,
+    .tick             = mod_photo_edit_tick,
+    .needs_fast_tick  = mod_photo_edit_needs_fast_tick,
+    .on_power_quiesce = mod_photo_edit_power_quiesce,
+    .shutdown         = mod_photo_edit_shutdown,
+};
+#endif
+
 /* ---- 机顶 REC 键自定义：输入线程只计数，动作全部在 UI 主线程执行 ---- */
 static int mod_rec_button_init(zvp_runtime_t *rt, uint32_t c1_code)
 {
@@ -1765,6 +1819,12 @@ static void recbtn_run(zvp_runtime_t *rt, bool hold)
     recording = zvp_hal_is_movie_recording();
 #endif
 #if ZVP_FEAT_LUT
+#if ZVP_FEAT_PHOTO_EDIT
+    if (rt->input.lut_drawer_open && rt->input.photo_edit) {
+        if (!hold) zvp_ui_edit_leave(rt);
+        return;
+    }
+#endif
     if (rt->input.lut_drawer_open && zvp_ui_quick_active()) { /* always the way out */
         zvp_ui_lut_drawer_close(rt, "rec_button");
         return;
@@ -1880,6 +1940,9 @@ static const zvp_module_t *const k_modules[] = {
 #endif
 #if ZVP_FEAT_FILTER_LOG
     &k_mod_filter_log,
+#endif
+#if ZVP_FEAT_PHOTO_EDIT
+    &k_mod_photo_edit,
 #endif
 #if ZVP_FEAT_POSE_GUIDE
     &k_mod_pose,

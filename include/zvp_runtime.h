@@ -44,6 +44,7 @@
 #if ZVP_FEAT_FILTER_LOG
 #include "zvp_filter_log.h"
 #include "zvp_pb_tag.h"
+#include "zvp_photo_edit.h"
 #endif
 #if ZVP_ENABLE_RAW14_PATCH
 #include "zvp_raw14_patch.h"
@@ -499,6 +500,10 @@ typedef struct zvp_runtime {
     zvp_filter_log_snap_t clip_snap; /* look at the start of the running video */
     zvp_pb_tag_ctx_t pb_tag;
 #endif
+#if ZVP_FEAT_PHOTO_EDIT
+    zvp_pe_ctx_t photo_edit;
+    uint32_t     handled_rec_edit_seq;
+#endif
 #if ZVP_FEAT_POSE_GUIDE
     zvp_pose_ctx_t pose;
     uint32_t       handled_pose_param_seq;
@@ -604,6 +609,13 @@ typedef struct zvp_runtime {
 
 #if ZVP_FEAT_FILE_SHARE
 void zvp_ui_share_dark_tick(zvp_runtime_t *rt, uint64_t now_ms);
+#endif
+
+#if ZVP_FEAT_PHOTO_EDIT
+int  zvp_bridge_init_photo_edit_ops(zvp_pe_ops_t *out_ops);
+/* REC held in playback: opens the photo on screen in the editor. */
+void zvp_ui_edit_request(zvp_runtime_t *rt);
+void zvp_ui_edit_leave(zvp_runtime_t *rt);
 #endif
 
 #if ZVP_FEAT_LUT

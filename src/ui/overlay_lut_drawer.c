@@ -1330,6 +1330,9 @@ void zvp_ui_overlay_lut_drawer_build(zvp_ui_t *ui, lv_obj_t *scr)
     }
 
     zvp_ui_quick_build(scr);
+#if ZVP_FEAT_PHOTO_EDIT
+    zvp_ui_edit_build(scr);
+#endif
     zvp_ui_overlay_lut_drawer_sync(ui, zvp_runtime_get(), false);
 }
 
@@ -1365,7 +1368,7 @@ static void show_current(zvp_ui_t *ui, zvp_runtime_t *rt)
 /* Also after another set was loaded: there is no way back to the old one. */
 void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
-    if (!ui || !rt) return;
+    if (!ui || !rt || rt->input.photo_edit) return;
     if (zvp_ui_quick_active()) {
         zvp_ui_quick_refresh(ui, rt);
         return;
@@ -1379,7 +1382,7 @@ void zvp_ui_overlay_lut_drawer_on_open(zvp_ui_t *ui, zvp_runtime_t *rt)
 
 void zvp_ui_overlay_lut_drawer_refresh(zvp_ui_t *ui, zvp_runtime_t *rt)
 {
-    if (!ui || !rt || !s_drw.top_bar) return;
+    if (!ui || !rt || !s_drw.top_bar || rt->input.photo_edit) return;
     if (zvp_ui_quick_active()) {
         zvp_ui_quick_refresh(ui, rt);
         return;
@@ -1556,12 +1559,21 @@ void zvp_ui_overlay_lut_drawer_sync(zvp_ui_t *ui, zvp_runtime_t *rt, bool open)
 {
     if (!ui || !rt || !s_drw.top_bar) return;
 
-    const bool quick = open && zvp_ui_quick_active();
+#if ZVP_FEAT_PHOTO_EDIT
+    const bool edit = open && rt->input.photo_edit;
+    zvp_ui_edit_sync(ui, rt, edit);
+    if (!open && !rt->input.lut_drawer_open) {
+        __atomic_store_n(&rt->input.photo_edit, false, __ATOMIC_RELEASE);
+    }
+#else
+    const bool edit = false;
+#endif
+    const bool quick = open && !edit && zvp_ui_quick_active();
     zvp_ui_quick_sync(ui, rt, quick);
     if (!open && !rt->input.lut_drawer_open) {
         zvp_ui_quick_request(false); /* the next opening is the drawer unless asked again */
     }
-    if (!open || quick) {
+    if (!open || quick || edit) {
         if (s_drw.drag_preview_pending) {
             (void)flush_drag_pending_preview(rt, zvp_monotonic_ms(), true);
         }
@@ -1764,6 +1776,11 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
     if (!ui || !rt || !rt->input.lut_drawer_open) {
         return false;
     }
+#if ZVP_FEAT_PHOTO_EDIT
+    if (rt->input.photo_edit) {
+        return zvp_ui_edit_on_key(ui, rt, act_mask);
+    }
+#endif
     if (zvp_ui_quick_active()) {
         return zvp_ui_quick_on_key(ui, rt, act_mask);
     }
@@ -1913,6 +1930,12 @@ bool zvp_ui_overlay_lut_drawer_on_key(zvp_ui_t *ui, zvp_runtime_t *rt, uint32_t 
 
 void zvp_ui_overlay_lut_drawer_tick(zvp_runtime_t *rt, uint64_t now_ms)
 {
+#if ZVP_FEAT_PHOTO_EDIT
+    if (rt && rt->input.lut_drawer_open && rt->input.photo_edit) {
+        zvp_ui_edit_tick(rt, now_ms);
+        return;
+    }
+#endif
     if (rt && rt->input.lut_drawer_open && zvp_ui_quick_active()) {
         zvp_ui_quick_tick(rt);
         return;

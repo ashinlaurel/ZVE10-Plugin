@@ -29,6 +29,7 @@ int      zvp_hal_read_sd_head(const char *path, void *buf, size_t cap, size_t *o
 int      zvp_hal_fsys_mkdir(const char *path);
 int      zvp_hal_write_sd_file(const char *dir, const char *path, const void *buf, size_t len);
 int      zvp_hal_remove_sd_file(const char *path);
+int      zvp_hal_rename_sd_file(const char *from, const char *to);
 int      zvp_hal_append_sd_file_hdr(const char *dir, const char *path,
                                     const void *hdr, size_t hdr_len,
                                     const void *data, size_t data_len);
