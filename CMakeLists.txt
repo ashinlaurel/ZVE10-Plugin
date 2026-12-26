@@ -315,6 +315,11 @@ if(ZVP_EFF_FEAT_FILTER_LOG AND ZVP_EFF_FEAT_DOUBLE_EXP AND ZVP_EFF_FEAT_LUT AND 
     # 24 million pixels a photo: speed matters more than size here.
     set_source_files_properties(src/zvp_photo_edit.c src/zvp_double_exp.c src/zvp_darkroom.c
         ${ZVP_TJPGD_GEN_DIR}/tjpgd.c PROPERTIES COMPILE_OPTIONS "-O3")
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        # -O3 sees through more calls and warns about log lines snprintf may cut short: harmless.
+        set_source_files_properties(src/zvp_photo_edit.c src/zvp_double_exp.c src/zvp_darkroom.c
+            PROPERTIES COMPILE_OPTIONS "-O3;-Wno-format-truncation")
+    endif()
 endif()
 if(ZVP_EFF_FEAT_REC_LOCK)
     list(APPEND ZVP_LOGIC_SOURCES src/zvp_rec_lock.c)
