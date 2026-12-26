@@ -1135,6 +1135,11 @@ static void *pe_worker(void *arg)
         pthread_mutex_unlock(&ctx->lock);
         int rc = pe_stopped(ctx) ? -ECANCELED : 0;
         if (rc == 0) rc = job == ZVP_PE_JOB_OPEN ? job_open(ctx) : (job == ZVP_PE_JOB_ZOOM ? job_zoom(ctx) : job_save(ctx));
+        if (rc != 0) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "[edit] job %d failed rc=%d (0x%08x)", (int)job, rc, (unsigned)rc);
+            pe_log(ctx, msg);
+        }
         pthread_mutex_lock(&ctx->lock);
         ctx->rc = rc;
         ctx->done = job;
@@ -1241,7 +1246,7 @@ bool zvp_pe_jpeg_path(const char *opened, char *out, size_t cap)
     }
     const char *dcim = strstr(opened, "DCIM");
     if (!ok || (!dcim && !strstr(opened, "dcim"))) return false; /* not the picture of a video */
-    memcpy(out, opened, n + 1u);
+    for (size_t i = 0u; i <= n; ++i) out[i] = opened[i] == '\\' ? '/' : opened[i]; /* Sony opens "A:\\DCIM\\..." */
     if (out[n - 1u] == 'W' || out[n - 1u] == 'w') memcpy(out + n - 4u, ".JPG", 4u);
     return true;
 }

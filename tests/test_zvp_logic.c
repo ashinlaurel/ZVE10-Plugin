@@ -12772,6 +12772,9 @@ static void test_photo_edit(void)
     char path[ZVP_PE_PATH_MAX];
     assert(zvp_pe_jpeg_path("A:/DCIM/100MSDCF/ZV_00001.ARW", path, sizeof(path)));
     assert(strcmp(path, "A:/DCIM/100MSDCF/ZV_00001.JPG") == 0);
+    /* As the camera writes them. */
+    assert(zvp_pe_jpeg_path("A:\\DCIM\\100MSDCF\\ZV_00001.ARW", path, sizeof(path)));
+    assert(strcmp(path, "A:/DCIM/100MSDCF/ZV_00001.JPG") == 0);
     assert(!zvp_pe_jpeg_path("A:/PRIVATE/M4ROOT/CLIP/C0001.MP4", path, sizeof(path)));
     assert(!zvp_pe_jpeg_path("", path, sizeof(path)));
 
