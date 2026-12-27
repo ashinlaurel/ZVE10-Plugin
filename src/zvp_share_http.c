@@ -109,6 +109,42 @@ static int send_download(int fd, const void *buf, size_t len)
     return send_wait(fd, buf, len, 360); /* 90s */
 }
 
+/* Looked up at run time: newer toolchains link ioctl to a name the camera does not have. */
+static int (*s_fn_ioctl)(int, unsigned long, ...);
+
+/* Bytes the other side has not confirmed yet, or -1. */
+static int unconfirmed(int fd)
+{
+    int q = -1;
+#if defined(__linux__)
+    if (!s_fn_ioctl || s_fn_ioctl(fd, 0x5411ul /* SIOCOUTQ */, &q) != 0) return -1;
+#elif defined(SO_NWRITE)
+    socklen_t l = sizeof(q);
+    if (getsockopt(fd, SOL_SOCKET, SO_NWRITE, &q, &l) != 0) return -1;
+#else
+    (void)fd;
+#endif
+    return q;
+}
+
+/* The end of a download: up to 1 MB is still in the socket. Stay until the phone has it
+ * all. Returns what it never confirmed (0 = everything arrived). */
+static int wait_confirmed(int fd)
+{
+    (void)shutdown(fd, SHUT_WR);
+    int left = unconfirmed(fd), before = left;
+    for (int idle = 0; left > 0 && idle < 1500 && !s_http_stop; ++idle) { /* 30s without a change */
+        char junk[256];
+        const ssize_t n = recv(fd, junk, sizeof(junk), MSG_DONTWAIT);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) break;
+        usleep(20000);
+        left = unconfirmed(fd);
+        if (left != before) idle = 0;
+        before = left;
+    }
+    return left;
+}
+
 static bool send_simple_resp(int fd, int code, const char *status,
                              const char *ctype, const void *body, size_t body_len,
                              const char *extra_hdr, bool keep_alive, bool head_only)
@@ -1230,15 +1266,18 @@ static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query, cons
         }
         const int why = ok ? 0 : errno;
         zip_src_close(&src);
+        const uint64_t t1 = zvp_monotonic_ms();
         int zero = 0;
         if (s_fn_sso) (void)s_fn_sso(fd, IPPROTO_TCP, TCP_CORK, &zero, (socklen_t)sizeof(zero));
         free(big_buf2);
         free(big_buf);
+        const int left = ok ? wait_confirmed(fd) : -1;
         if (ok) __atomic_add_fetch(&ctx->http_bytes_sent, r_end - r_start + 1u, __ATOMIC_RELAXED);
-        zvp_logf("[share] http zip files=%u %lluB from=%llu at=%llu in %llums ok=%d err=%d [read=%llums send=%llums ra=%d]", (unsigned)n,
+        zvp_logf("[share] http zip files=%u %lluB from=%llu at=%llu in %llums ok=%d err=%d [read=%llums send=%llums ra=%d] unconfirmed=%d after %llums", (unsigned)n,
                  (unsigned long long)full, (unsigned long long)r_start, (unsigned long long)out.pos,
-                 (unsigned long long)(zvp_monotonic_ms() - t0), ok ? 1 : 0, why,
-                 (unsigned long long)src.read_ms, (unsigned long long)out.send_ms, ahead ? 1 : 0);
+                 (unsigned long long)(t1 - t0), ok ? 1 : 0, why,
+                 (unsigned long long)src.read_ms, (unsigned long long)out.send_ms, ahead ? 1 : 0,
+                 left, (unsigned long long)(zvp_monotonic_ms() - t1));
     }
     free(paths);
     free(ents);
@@ -1793,6 +1832,7 @@ int zvp_share_http_start(zvp_share_ctx_t *ctx, uint16_t port)
     pthread_mutex_lock(&s_http_ctl_lock);
     s_fn_sso = (fn_setsockopt_t)dlsym(RTLD_DEFAULT, "setsockopt");
     s_fn_fc  = (fn_fcntl_t)dlsym(RTLD_DEFAULT, "fcntl");
+    s_fn_ioctl = (int (*)(int, unsigned long, ...))dlsym(RTLD_DEFAULT, "ioctl");
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
