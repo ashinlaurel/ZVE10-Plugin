@@ -69,7 +69,8 @@ static int wait_fd(int fd, short events, int timeout_ms)
     return poll(&pfd, 1u, timeout_ms);
 }
 
-static int send_all(int fd, const void *buf, size_t len)
+/* idle_max: how many 250 ms waits in a row without the client taking a byte. */
+static int send_wait(int fd, const void *buf, size_t len, int idle_max)
 {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0u;
@@ -85,12 +86,27 @@ static int send_all(int fd, const void *buf, size_t len)
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             int pr = wait_fd(fd, POLLOUT, 250);
             if (pr < 0 && errno != EINTR) return -1;
-            if (pr == 0 && ++idle_waits > 24) return -1; /* ~6s 写超时 */
+            if (pr == 0 && ++idle_waits > idle_max) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
             continue;
         }
         return -1;
     }
     return (sent == len) ? 0 : -1;
+}
+
+static int send_all(int fd, const void *buf, size_t len)
+{
+    return send_wait(fd, buf, len, 24); /* ~6s */
+}
+
+/* A phone stops reading a download for a while: a question on its screen, a full write
+ * cache, the screen going off. A connection that is really gone fails by itself. */
+static int send_download(int fd, const void *buf, size_t len)
+{
+    return send_wait(fd, buf, len, 360); /* 90s */
 }
 
 static bool send_simple_resp(int fd, int code, const char *status,
@@ -743,7 +759,7 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
                 if (ar < 0) { ok = false; break; }
                 if (ar == 0) break;
                 uint64_t ts0 = zvp_monotonic_ms();
-                int sr = send_all(fd, ptr, len);
+                int sr = send_download(fd, ptr, len);
                 send_ms += (zvp_monotonic_ms() - ts0);
                 zvp_share_ra_release(&ra);
                 if (sr != 0) { ok = false; break; }
@@ -760,7 +776,7 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
                 uint64_t tr1 = zvp_monotonic_ms();
                 read_ms += (tr1 - tr0);
                 if (r <= 0) { ok = false; break; }
-                if (send_all(fd, tx_buf, (size_t)r) != 0) { ok = false; break; }
+                if (send_download(fd, tx_buf, (size_t)r) != 0) { ok = false; break; }
                 send_ms += (zvp_monotonic_ms() - tr1);
                 sent_bytes += (uint64_t)r;
                 rem -= (uint64_t)r;
@@ -803,7 +819,11 @@ static bool handle_file_req(int fd, zvp_share_ctx_t *ctx, const char *query,
 #define ZVP_ZIP_MAX_FILES 1000u
 
 static pthread_mutex_t s_zip_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint64_t id; uint32_t seq; size_t len; char *list; } s_zip[ZVP_ZIP_SLOTS];
+static struct {
+    uint64_t id; uint32_t seq; size_t len; char *list;
+    /* Checksums of the files sent so far, so a resumed download need not read them again. */
+    uint64_t crc_total; uint32_t crc_n; uint32_t *crc;
+} s_zip[ZVP_ZIP_SLOTS];
 static uint32_t s_zip_seq = 0u;
 
 /* Not strtoull: newer toolchains bind it to GLIBC_2.38, which the camera's libc lacks. */
@@ -828,6 +848,7 @@ static bool zip_list_append(uint64_t id, const char *body, size_t len)
         sl = oldest;
         s_zip[sl].id = id;
         s_zip[sl].len = 0u;
+        s_zip[sl].crc_n = 0u;
         s_zip[sl].seq = ++s_zip_seq;
     }
     size_t need = s_zip[sl].len + len + 2u;
@@ -859,6 +880,178 @@ static char *zip_list_copy(uint64_t id)
     return out;
 }
 
+/* The first files' checksums if they are known for this very ZIP; how many. */
+static uint32_t zip_crc_load(uint64_t id, uint64_t total, zvp_zip_entry_t *ents, uint32_t n)
+{
+    uint32_t have = 0u;
+    pthread_mutex_lock(&s_zip_lock);
+    for (int i = 0; id != 0u && i < ZVP_ZIP_SLOTS; ++i) {
+        if (s_zip[i].id != id || !s_zip[i].crc || s_zip[i].crc_total != total) continue;
+        have = s_zip[i].crc_n < n ? s_zip[i].crc_n : n;
+        for (uint32_t k = 0u; k < have; ++k) ents[k].crc = s_zip[i].crc[k];
+        break;
+    }
+    pthread_mutex_unlock(&s_zip_lock);
+    return have;
+}
+
+static void zip_crc_store(uint64_t id, uint64_t total, uint32_t at, uint32_t crc)
+{
+    pthread_mutex_lock(&s_zip_lock);
+    for (int i = 0; id != 0u && i < ZVP_ZIP_SLOTS; ++i) {
+        if (s_zip[i].id != id) continue;
+        if (!s_zip[i].crc) s_zip[i].crc = (uint32_t *)malloc(ZVP_ZIP_MAX_FILES * sizeof(uint32_t));
+        if (s_zip[i].crc_total != total) {
+            s_zip[i].crc_total = total;
+            s_zip[i].crc_n = 0u;
+        }
+        if (s_zip[i].crc && s_zip[i].crc_n == at && at < ZVP_ZIP_MAX_FILES) {
+            s_zip[i].crc[at] = crc;
+            s_zip[i].crc_n = at + 1u;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&s_zip_lock);
+}
+
+/* The ZIP is made in order; only the bytes [from, to) are sent. */
+typedef struct zip_out {
+    int      fd;
+    uint64_t pos, from, to;
+    uint64_t send_ms;
+} zip_out_t;
+
+static bool zip_put(zip_out_t *o, const void *data, size_t len)
+{
+    const uint64_t a = o->pos > o->from ? o->pos : o->from;
+    const uint64_t e = o->pos + len < o->to ? o->pos + len : o->to;
+    const uint8_t *p = (const uint8_t *)data + (size_t)(a - o->pos < len ? a - o->pos : len);
+    o->pos += len;
+    if (a >= e) return true;
+    const uint64_t t0 = zvp_monotonic_ms();
+    const int rc = send_download(o->fd, p, (size_t)(e - a));
+    o->send_ms += zvp_monotonic_ms() - t0;
+    return rc == 0;
+}
+
+/* The files of a ZIP read as one stream, so the read-ahead does not stop between them. */
+typedef struct zip_rd {
+    zvp_share_ctx_t       *ctx;
+    const zvp_zip_entry_t *ents;
+    const char           **paths;
+    uint32_t               n, at, left;
+    int                    fh;
+} zip_rd_t;
+
+static int zip_rd_read(zip_rd_t *rd, uint8_t *buf, uint32_t want)
+{
+    uint32_t got = 0u;
+    while (got < want && rd->at < rd->n && !s_http_stop) {
+        if (rd->fh < 0) {
+            rd->left = rd->ents[rd->at].size;
+            if (rd->left == 0u) {
+                rd->at++;
+                continue;
+            }
+            if (rd->ctx->ops.open_ro(rd->paths[rd->at], &rd->fh) != 0 || rd->fh < 0) {
+                rd->fh = -1;
+                return -1;
+            }
+        }
+        const uint32_t ask = want - got < rd->left ? want - got : rd->left;
+        const int r = rd->ctx->ops.read_ro(rd->fh, buf + got, ask);
+        if (r <= 0 || (uint32_t)r > ask) return -1; /* shorter than the ZIP says */
+        got += (uint32_t)r;
+        rd->left -= (uint32_t)r;
+        if (rd->left == 0u) {
+            (void)rd->ctx->ops.close_ro(rd->fh);
+            rd->fh = -1;
+            rd->at++;
+        }
+    }
+    return (int)got;
+}
+
+/* The read-ahead hands its reader a number: the place in this table. */
+static zip_rd_t *s_zip_rd[ZVP_HTTP_WORKERS];
+
+static int zip_ra_read(int at, void *buf, uint32_t want)
+{
+    zip_rd_t *rd = __atomic_load_n(&s_zip_rd[at], __ATOMIC_ACQUIRE);
+    return rd ? zip_rd_read(rd, (uint8_t *)buf, want) : -1;
+}
+
+typedef struct zip_src {
+    zip_rd_t       rd;
+    zvp_share_ra_t ra;
+    int            slot;     /* in s_zip_rd, -1 = no read-ahead */
+    bool           borrowed; /* a read-ahead buffer is in use */
+    uint8_t       *buf;
+    size_t         cap;
+    const uint8_t *p;
+    size_t         have;
+    uint64_t       read_ms;
+} zip_src_t;
+
+static void zip_src_open(zip_src_t *s, uint8_t *buf, uint8_t *buf2, size_t cap, uint64_t bytes)
+{
+    s->buf = buf;
+    s->cap = cap;
+    s->slot = -1;
+    if (!buf2 || bytes < ZVP_HTTP_RA_MIN_SZ || !s_ra_pt.create || !s_ra_pt.join) return;
+    for (int i = 0; i < ZVP_HTTP_WORKERS; ++i) {
+        zip_rd_t *none = NULL;
+        if (!__atomic_compare_exchange_n(&s_zip_rd[i], &none, &s->rd, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        if (zvp_share_ra_start(&s->ra, &s_ra_pt, zip_ra_read, zvp_monotonic_ms, i,
+                               buf, buf2, cap, bytes) == 0) {
+            s->slot = i;
+        } else {
+            __atomic_store_n(&s_zip_rd[i], NULL, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+}
+
+static void zip_src_close(zip_src_t *s)
+{
+    if (s->slot >= 0) {
+        s->read_ms = zvp_share_ra_read_ms(&s->ra);
+        zvp_share_ra_close(&s->ra); /* waits for its thread */
+        __atomic_store_n(&s_zip_rd[s->slot], NULL, __ATOMIC_RELEASE);
+        s->slot = -1;
+    }
+    if (s->rd.fh >= 0) (void)s->rd.ctx->ops.close_ro(s->rd.fh);
+    s->rd.fh = -1;
+}
+
+/* Up to want bytes; 0 = the card failed or sharing stops. */
+static size_t zip_src_take(zip_src_t *s, size_t want, const uint8_t **out)
+{
+    if (s->have == 0u) {
+        if (s->slot >= 0) {
+            if (s->borrowed) zvp_share_ra_release(&s->ra);
+            s->borrowed = zvp_share_ra_acquire(&s->ra, &s->p, &s->have) == 1;
+            if (!s->borrowed) s->have = 0u;
+        } else {
+            const uint64_t t0 = zvp_monotonic_ms();
+            const int r = zip_rd_read(&s->rd, s->buf, (uint32_t)s->cap);
+            s->read_ms += zvp_monotonic_ms() - t0;
+            s->p = s->buf;
+            s->have = r > 0 ? (size_t)r : 0u;
+        }
+        if (s->have == 0u) {
+            errno = EIO;
+            return 0u;
+        }
+    }
+    const size_t len = want < s->have ? want : s->have;
+    *out = s->p;
+    s->p += len;
+    s->have -= len;
+    return len;
+}
+
 static bool zip_name_used(const zvp_zip_entry_t *ents, uint32_t n, const char *name)
 {
     for (uint32_t i = 0u; i < n; ++i) {
@@ -888,44 +1081,35 @@ static void zip_pick_name(zvp_zip_entry_t *ents, uint32_t n, const char *path)
     }
 }
 
-static bool zip_send_file(int fd, zvp_share_ctx_t *ctx, const char *path, zvp_zip_entry_t *e,
-                          uint8_t *buf, size_t cap)
+static bool zip_send_file(zip_out_t *out, zip_src_t *src, zvp_zip_entry_t *e)
 {
-    int fh = -1;
-    if (ctx->ops.open_ro(path, &fh) != 0 || fh < 0) return false;
-    uint32_t rem = e->size;
-    bool ok = true;
     uint8_t bh[5];
+    uint32_t rem = e->size;
     e->crc = 0u;
-    if (rem == 0u) ok = send_all(fd, bh, zvp_share_zip_block_header(0u, true, bh)) == 0;
-    while (ok && rem > 0u && !s_http_stop) {
-        /* cap is a multiple of ZVP_ZIP_BLOCK, so only the file's last block is short. */
-        uint32_t want = (rem > cap) ? (uint32_t)cap : rem, got = 0u;
-        while (got < want) {
-            int r = ctx->ops.read_ro(fh, buf + got, want - got);
-            if (r <= 0) break;
-            got += (uint32_t)r;
-        }
-        if (got != want) { ok = false; break; }
-        e->crc = zvp_share_crc32_update(e->crc, buf, want);
-        rem -= want;
-        for (uint32_t o = 0u; ok && o < want; o += ZVP_ZIP_BLOCK) {
-            uint32_t bl = (want - o > ZVP_ZIP_BLOCK) ? ZVP_ZIP_BLOCK : (want - o);
-            bool last = (rem == 0u && o + bl == want);
-            ok = send_all(fd, bh, zvp_share_zip_block_header(bl, last, bh)) == 0 &&
-                 send_all(fd, buf + o, bl) == 0;
+    if (rem == 0u) return zip_put(out, bh, zvp_share_zip_block_header(0u, true, bh));
+    while (rem > 0u) {
+        uint32_t bl = rem > ZVP_ZIP_BLOCK ? ZVP_ZIP_BLOCK : rem;
+        rem -= bl;
+        if (!zip_put(out, bh, zvp_share_zip_block_header(bl, rem == 0u, bh))) return false;
+        while (bl > 0u) {
+            const uint8_t *p = NULL;
+            const size_t len = s_http_stop ? 0u : zip_src_take(src, bl, &p);
+            if (len == 0u) return false;
+            e->crc = zvp_share_crc32_update(e->crc, p, len);
+            if (!zip_put(out, p, len)) return false;
+            bl -= (uint32_t)len;
         }
     }
-    (void)ctx->ops.close_ro(fh);
-    return ok && rem == 0u;
+    return true;
 }
 
-static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query,
+static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query, const char *req_hdrs,
                            uint8_t *io_buf, size_t io_cap, bool keep_alive, bool head_only)
 {
     char ids[24] = { 0 };
     (void)extract_query_param(query, "id", ids, sizeof(ids));
-    char *list = zip_list_copy(zip_parse_id(ids));
+    const uint64_t id = zip_parse_id(ids);
+    char *list = zip_list_copy(id);
     uint32_t lines = 0u;
     for (const char *c = list; c && *c; ++c) lines += (*c == '\n');
     if (lines > ZVP_ZIP_MAX_FILES) lines = ZVP_ZIP_MAX_FILES;
@@ -963,40 +1147,98 @@ static bool handle_zip_req(int fd, zvp_share_ctx_t *ctx, const char *query,
         return ok;
     }
 
-    char hdr[384];
+    /* A download that broke off goes on where it stopped. "Accept-Ranges" is left out on
+     * purpose: Chrome would open several connections at once, and each has to read the card. */
+    const uint64_t full = total + cd_size + 22u;
+    char etag[48];
+    snprintf(etag, sizeof(etag), "\"zip-%llu-%llu\"", (unsigned long long)id, (unsigned long long)full);
+    uint64_t r_start = 0u, r_end = full - 1u;
+    bool partial = false;
+    const char *rng = find_header_ci(req_hdrs, "Range");
+    const char *cond = find_header_ci(req_hdrs, "If-Range");
+    if (rng && (!cond || strncmp(cond, etag, strlen(etag)) == 0)) {
+        char line[96];
+        const size_t rl = strcspn(rng, "\r\n");
+        snprintf(line, sizeof(line), "%.*s", (int)(rl < sizeof(line) ? rl : sizeof(line) - 1u), rng);
+        partial = zvp_share_parse_range(line, full, &r_start, &r_end);
+        if (!partial) {
+            char extra[64];
+            snprintf(extra, sizeof(extra), "Content-Range: bytes */%llu\r\n", (unsigned long long)full);
+            ok = send_simple_resp(fd, 416, "Range Not Satisfiable", "text/plain", "bad range", 9u,
+                                  extra, keep_alive, head_only);
+            free(paths);
+            free(ents);
+            free(list);
+            return ok;
+        }
+    }
+    char crange[96] = "";
+    if (partial) {
+        snprintf(crange, sizeof(crange), "Content-Range: bytes %llu-%llu/%llu\r\n",
+                 (unsigned long long)r_start, (unsigned long long)r_end, (unsigned long long)full);
+    }
+    char hdr[512];
     int hn = snprintf(hdr, sizeof(hdr),
-                      "HTTP/1.1 200 OK\r\n"
+                      "HTTP/1.1 %s\r\n"
                       "Content-Type: application/zip\r\n"
                       "Content-Length: %llu\r\n"
+                      "%s"
+                      "ETag: %s\r\n"
                       "Content-Disposition: attachment; filename=\"ZV-E10_%u_files.zip\"\r\n"
                       "Cache-Control: no-store\r\n"
                       "X-Content-Type-Options: nosniff\r\n"
                       "Connection: close\r\n\r\n",
-                      (unsigned long long)(total + cd_size + 22u), (unsigned)n);
+                      partial ? "206 Partial Content" : "200 OK",
+                      (unsigned long long)(r_end - r_start + 1u), crange, etag, (unsigned)n);
     ok = (hn > 0 && (size_t)hn < sizeof(hdr) && send_all(fd, hdr, (size_t)hn) == 0);
     if (ok && !head_only) {
         uint8_t *big_buf = (uint8_t *)malloc(ZVP_HTTP_LARGE_CHK_SZ);
-        uint8_t *buf = big_buf ? big_buf : io_buf;
-        size_t cap = big_buf ? ZVP_HTTP_LARGE_CHK_SZ : io_cap;
+        uint8_t *big_buf2 = big_buf ? (uint8_t *)malloc(ZVP_HTTP_LARGE_CHK_SZ) : NULL;
         uint8_t rec[128];
         int one = 1;
         if (s_fn_sso) (void)s_fn_sso(fd, IPPROTO_TCP, TCP_CORK, &one, (socklen_t)sizeof(one));
         uint64_t t0 = zvp_monotonic_ms();
-        for (uint32_t i = 0u; ok && i < n; ++i) {
-            ok = send_all(fd, rec, zvp_share_zip_local(&ents[i], rec, sizeof(rec))) == 0 &&
-                 zip_send_file(fd, ctx, paths[i], &ents[i], buf, cap) &&
-                 send_all(fd, rec, zvp_share_zip_descriptor(&ents[i], rec)) == 0;
+        zip_out_t out = { fd, 0u, r_start, r_end + 1u, 0u };
+        const uint32_t known = zip_crc_load(id, total, ents, n);
+        uint32_t first = 0u;
+        while (first < known) { /* files the phone already has */
+            const uint64_t next = first + 1u < n ? ents[first + 1u].offset : total;
+            if (next > out.from) break;
+            out.pos = next;
+            first++;
         }
-        for (uint32_t i = 0u; ok && i < n; ++i) {
-            ok = send_all(fd, rec, zvp_share_zip_central(&ents[i], rec, sizeof(rec))) == 0;
+        uint64_t bytes = 0u;
+        for (uint32_t i = first; i < n; ++i) bytes += ents[i].size;
+        zip_src_t src;
+        memset(&src, 0, sizeof(src));
+        src.rd = (zip_rd_t){ ctx, ents, paths, n, first, 0u, -1 };
+        zip_src_open(&src, big_buf ? big_buf : io_buf, big_buf2,
+                     big_buf ? ZVP_HTTP_LARGE_CHK_SZ : io_cap, bytes);
+        const bool ahead = src.slot >= 0;
+        for (uint32_t i = first; ok && i < n && out.pos < out.to; ++i) {
+            ok = zip_put(&out, rec, zvp_share_zip_local(&ents[i], rec, sizeof(rec))) &&
+                 zip_send_file(&out, &src, &ents[i]);
+            if (!ok) break;
+            zip_crc_store(id, total, i, ents[i].crc);
+            ok = zip_put(&out, rec, zvp_share_zip_descriptor(&ents[i], rec));
         }
-        if (ok) ok = send_all(fd, rec, zvp_share_zip_end(n, (uint32_t)cd_size, (uint32_t)total, rec)) == 0;
+        for (uint32_t i = 0u; ok && i < n && out.pos < out.to; ++i) {
+            ok = zip_put(&out, rec, zvp_share_zip_central(&ents[i], rec, sizeof(rec)));
+        }
+        if (ok && out.pos < out.to) {
+            ok = zip_put(&out, rec, zvp_share_zip_end(n, (uint32_t)cd_size, (uint32_t)total, rec));
+        }
+        const int why = ok ? 0 : errno;
+        zip_src_close(&src);
         int zero = 0;
         if (s_fn_sso) (void)s_fn_sso(fd, IPPROTO_TCP, TCP_CORK, &zero, (socklen_t)sizeof(zero));
+        free(big_buf2);
         free(big_buf);
-        if (ok) __atomic_add_fetch(&ctx->http_bytes_sent, total, __ATOMIC_RELAXED);
-        zvp_logf("[share] http zip files=%u %lluB in %llums ok=%d", (unsigned)n,
-                 (unsigned long long)total, (unsigned long long)(zvp_monotonic_ms() - t0), ok ? 1 : 0);
+        if (ok) __atomic_add_fetch(&ctx->http_bytes_sent, r_end - r_start + 1u, __ATOMIC_RELAXED);
+        zvp_logf("[share] http zip files=%u %lluB from=%llu at=%llu in %llums ok=%d err=%d [read=%llums send=%llums ra=%d]", (unsigned)n,
+                 (unsigned long long)full, (unsigned long long)r_start, (unsigned long long)out.pos,
+                 (unsigned long long)(zvp_monotonic_ms() - t0), ok ? 1 : 0, why,
+                 (unsigned long long)src.read_ms, (unsigned long long)out.send_ms, ahead ? 1 : 0);
     }
     free(paths);
     free(ents);
@@ -1357,7 +1599,7 @@ static bool dispatch_one_request(int cfd, zvp_share_ctx_t *ctx, uint8_t *io_buf,
     } else if (is_get && strcmp(target, "/api/file") == 0) {
         cont = handle_file_req(cfd, ctx, query, req, io_buf, io_cap, keep_alive, is_head);
     } else if (is_get && strcmp(target, "/api/zip") == 0) {
-        cont = handle_zip_req(cfd, ctx, query, io_buf, io_cap, keep_alive, is_head);
+        cont = handle_zip_req(cfd, ctx, query, req, io_buf, io_cap, keep_alive, is_head);
     } else if (strcmp(method, "POST") == 0 && strcmp(target, "/api/zip_add") == 0) {
         char ids[24] = { 0 };
         (void)extract_query_param(query, "id", ids, sizeof(ids));
