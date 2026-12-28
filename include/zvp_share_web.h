@@ -133,6 +133,9 @@ ZVP_SHARE_WEB_TEXT("<div class='fsbar'><button class='btn' id='fs-up' onclick='f
 "</div>"
 "<div id='lk' style='display:none'></div>"
 "<div id='v-cfg' class='panel'>"
+ZVP_SHARE_WEB_TEXT("<div class='card'><h2>下载</h2>", "<div class='card'><h2>Downloads</h2>")
+ZVP_SHARE_WEB_TEXT("<label class='sw'><span>多张照片打包为 ZIP</span><input type='checkbox' id='dl-zip' onchange='setZip(this.checked)'></label>", "<label class='sw'><span>Pack several photos into one ZIP</span><input type='checkbox' id='dl-zip' onchange='setZip(this.checked)'></label>")
+"<p class='note' id='dl-note'></p></div>"
 ZVP_SHARE_WEB_TEXT("<div class='card'><h2>Wi-Fi</h2>", "<div class='card'><h2>Wi-Fi</h2>")
 ZVP_SHARE_WEB_TEXT("<div class='row'><label for='wifi_mode'>连接方式</label><select id='wifi_mode' onchange='cfgVis()'><option value='0'>相机自建热点</option><option value='1'>接入家中 / 影棚路由器</option></select></div>", "<div class='row'><label for='wifi_mode'>How to connect</label><select id='wifi_mode' onchange='cfgVis()'><option value='0'>Camera makes its own Wi-Fi</option><option value='1'>Camera joins your home Wi-Fi</option></select></div>")
 "<div id='cfg-ap'>"
@@ -166,7 +169,7 @@ ZVP_SHARE_WEB_TEXT("<div class='acts'><button class='btn' onclick='saveCfg(true)
 ZVP_SHARE_WEB_TEXT("<div class='dock' id='dock'><span id='sel-cnt'>已选 0 项</span>", "<div class='dock' id='dock'><span id='sel-cnt'>0 selected</span>")
 ZVP_SHARE_WEB_TEXT("<div style='display:flex;gap:6px;'><button class='btn' onclick='clearSel()'>取消</button>", "<div style='display:flex;gap:6px;'><button class='btn' onclick='clearSel()'>Clear</button>")
 ZVP_SHARE_WEB_TEXT("<button class='btn' id='dock-ftp' onclick='pushSel()'>上传</button>", "<button class='btn' id='dock-ftp' onclick='pushSel()'>Upload</button>")
-ZVP_SHARE_WEB_TEXT("<button class='btn pri' onclick='dlSel()'>下载</button></div></div>", "<button class='btn pri' onclick='dlSel()'>Download</button></div></div>")
+ZVP_SHARE_WEB_TEXT("<button class='btn pri' id='dock-dl' onclick='dlSel()'>下载</button></div></div>", "<button class='btn pri' id='dock-dl' onclick='dlSel()'>Download</button></div></div>")
 "<div class='modal' id='mod' onclick='if(event.target===this)closeMod()'>"
 "<div class='mtop'><div><b id='mod-name'></b><span id='mod-pos'></span></div>"
 ZVP_SHARE_WEB_TEXT("<button class='btn ico' aria-label='关闭' onclick='closeMod()'><svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><path d='M6 6l12 12M18 6L6 18'/></svg></button></div>", "<button class='btn ico' aria-label='Close' onclick='closeMod()'><svg class='ic' viewBox='0 0 24 24' aria-hidden='true'><path d='M6 6l12 12M18 6L6 18'/></svg></button></div>")
@@ -297,14 +300,33 @@ ZVP_SHARE_WEB_TEXT("if(off===0&&list.length===0){document.getElementById('gal-bo
 "var bm=document.getElementById('btn-more');"
 ZVP_SHARE_WEB_TEXT("if(off<fltTotal&&list.length>0){bm.style.display='inline-flex';bm.textContent='加载更多 ('+off+' / '+fltTotal+')';}else{bm.style.display='none';}", "if(off<fltTotal&&list.length>0){bm.style.display='inline-flex';bm.textContent='Load more ('+off+' / '+fltTotal+')';}else{bm.style.display='none';}")
 ZVP_SHARE_WEB_TEXT("}).catch(function(){if(tok!==lmTok)return;lmBusy=0;toast('加载失败，请检查 Wi-Fi 连接');});}", "}).catch(function(){if(tok!==lmTok)return;lmBusy=0;toast('Could not load. Check that you are still on the camera’s Wi-Fi');});}")
-ZVP_SHARE_WEB_TEXT("function renderSel(){var s=curSel(),c=Object.keys(s).length;document.querySelectorAll('.item').forEach(function(d){d.className='item'+(galSel[d.dataset.path]?' sel':'');});document.querySelectorAll('.fsrow').forEach(function(d){d.className='fsrow'+(sdSel[d.dataset.path]?' sel':'');});document.getElementById('sel-cnt').textContent='已选 '+c+' 项';document.getElementById('dock').className='dock'+(c?' show':'');}", "function renderSel(){var s=curSel(),c=Object.keys(s).length;document.querySelectorAll('.item').forEach(function(d){d.className='item'+(galSel[d.dataset.path]?' sel':'');});document.querySelectorAll('.fsrow').forEach(function(d){d.className='fsrow'+(sdSel[d.dataset.path]?' sel':'');});document.getElementById('sel-cnt').textContent=c+' selected';document.getElementById('dock').className='dock'+(c?' show':'');}")
-"function clearSel(){if(sdMode)sdSel={};else galSel={};renderSel();}"
+ZVP_SHARE_WEB_TEXT("function renderSel(){var s=curSel(),c=Object.keys(s).length;document.querySelectorAll('.item').forEach(function(d){d.className='item'+(galSel[d.dataset.path]?' sel':'');});document.querySelectorAll('.fsrow').forEach(function(d){d.className='fsrow'+(sdSel[d.dataset.path]?' sel':'');});document.getElementById('sel-cnt').textContent=sv?'正在保存 '+(sv.i+1)+' / '+sv.n:'已选 '+c+' 项';document.getElementById('dock-dl').textContent=sv?'停止':'下载';document.getElementById('dock').className='dock'+(c||sv?' show':'');}", "function renderSel(){var s=curSel(),c=Object.keys(s).length;document.querySelectorAll('.item').forEach(function(d){d.className='item'+(galSel[d.dataset.path]?' sel':'');});document.querySelectorAll('.fsrow').forEach(function(d){d.className='fsrow'+(sdSel[d.dataset.path]?' sel':'');});document.getElementById('sel-cnt').textContent=sv?'Saving '+(sv.i+1)+' of '+sv.n:c+' selected';document.getElementById('dock-dl').textContent=sv?'Stop':'Download';document.getElementById('dock').className='dock'+(c||sv?' show':'');}")
+"function clearSel(){if(sv)svStop();if(sdMode)sdSel={};else galSel={};renderSel();}"
 "function toggleAll(){var src=sdMode?fsFiles:items,s=curSel();if(Object.keys(s).length===src.length&&src.length>0){clearSel();return;}if(sdMode)sdSel={};else galSel={};s=curSel();src.forEach(function(it){s[it.path]=1;});renderSel();}"
+/* Without ZIP the page fetches the files one after another and hands each to the browser when
+ * it is complete. A saved file loses its tick, so what is left can be tried again. Files too
+ * large for the page's memory go to the browser as plain links. */
+"var sv=null,zipOn=1;try{zipOn=localStorage.getItem('zvzip')==='0'?0:1;}catch(e){}"
+"function zipNote(){document.getElementById('dl-zip').checked=!!zipOn;"
+ZVP_SHARE_WEB_TEXT("document.getElementById('dl-note').textContent=zipOn?'关闭后逐张保存，无需解压。':'逐张保存，请保持此页面打开。浏览器询问时请允许下载多个文件。';}", "document.getElementById('dl-note').textContent=zipOn?'Turn off to save each photo by itself, with nothing to unzip.':'Photos are saved one after another. Keep this page open, and allow multiple downloads if the browser asks.';}")
+"function setZip(v){zipOn=v?1:0;zipNote();try{localStorage.setItem('zvzip',v?'1':'0');}catch(e){}}zipNote();"
+"function svStop(){var j=sv;sv=null;if(j&&j.ac)j.ac.abort();renderSel();}"
+"function svEach(ks){var S=curSel(),j={i:0,n:ks.length,bad:0,ac:null};sv=j;renderSel();"
+"var next=function(ok,wait){if(sv!==j)return;if(ok)delete S[ks[j.i]];else j.bad++;j.i++;"
+"if(j.i<j.n){renderSel();setTimeout(function(){go(0);},wait);return;}sv=null;renderSel();"
+ZVP_SHARE_WEB_TEXT("toast(j.bad?j.bad+' 个文件未保存，仍为选中状态':'已保存 '+j.n+' 个文件');};", "toast(j.bad?j.bad+' not saved. They are still selected':j.n+' files saved');};")
+"var go=function(k){if(sv!==j)return;var p=ks[j.i],n=p.split('/').pop(),u='/api/file?dl=1&path='+encodeURIComponent(p);"
+"if((szOf[p]||0)>2e8){dlUrl(u,n);next(1,4000);return;}"
+"j.ac=window.AbortController?new AbortController():null;"
+"fetch(u,j.ac?{signal:j.ac.signal}:{}).then(function(r){if(!r.ok)throw 0;return r.blob();}).then(function(b){if(sv!==j)return;"
+"if(szOf[p]&&b.size!==szOf[p])throw 0;var o=URL.createObjectURL(b);dlUrl(o,n);setTimeout(function(){URL.revokeObjectURL(o);},60000);next(1,400);"
+"}).catch(function(){if(sv!==j)return;if(k<2)setTimeout(function(){go(k+1);},1500);else next(0,400);});};go(0);}"
 "function dlUrl(u,n){var a=document.createElement('a');a.href=u;a.download=n||'';document.body.appendChild(a);a.click();document.body.removeChild(a);}"
 /* One file downloads as is; several go into one ZIP (split at 2 GB or 500 files). */
-"var zipBusy=0;function dlSel(){var ks=Object.keys(curSel());if(!ks.length||zipBusy)return;"
+"var zipBusy=0;function dlSel(){if(sv){svStop();return;}var ks=Object.keys(curSel());if(!ks.length||zipBusy)return;"
 "var one=function(p){dlUrl('/api/file?dl=1&path='+encodeURIComponent(p),p.split('/').pop());};"
 "if(ks.length===1){one(ks[0]);return;}"
+"if(!zipOn){svEach(ks);return;}"
 "var gs=[],g=null,sum=0;ks.forEach(function(p){var z=szOf[p]||0;if(!g||g.length>=500||sum+z>2e9){g=[];gs.push(g);sum=0;}g.push(p);sum+=z;});"
 "zipBusy=1;var id=Date.now(),gi=0;"
 ZVP_SHARE_WEB_TEXT("var fail=function(){zipBusy=0;toast('打包失败，请重试');};", "var fail=function(){zipBusy=0;toast('Could not prepare the download. Try again');};")
