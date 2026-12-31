@@ -49,6 +49,7 @@ option(ZVP_FEAT_FILE_SHARE "启用无线文件共享模块 (HTTP 扫码相册 / 
 option(ZVP_FEAT_VIDEO_META "启用录像元数据 Sidecar JSON 输出 (依赖 ZVP_FEAT_ZOOM_LEVER)" ON)
 option(ZVP_FEAT_FILTER_LOG "启用拍照滤镜记录模块 (记录 DSC 文件名与滤镜映射)" ON)
 option(ZVP_FEAT_REC_LOCK "启用录像自动锁定 AWB/AE 与手动 AWB 锁定模块" ON)
+option(ZVP_FEAT_CRAW "启用 2K/HD 30P 硬件 cRAW 与 USB 外录模块" ON)
 
 set(ZVP_LANG_COUNT 0)
 foreach(_l IN ITEMS ZVP_LANG_EN ZVP_LANG_VI ZVP_LANG_JA ZVP_LANG_TH ZVP_LANG_ID)
@@ -84,6 +85,7 @@ set(ZVP_ALL_FEATURES
     VIDEO_META
     FILTER_LOG
     REC_LOCK
+    CRAW
 )
 
 if(ZVP_PROFILE_UPPER STREQUAL "LITE")
@@ -320,6 +322,12 @@ if(ZVP_EFF_FEAT_FILTER_LOG AND ZVP_EFF_FEAT_DOUBLE_EXP AND ZVP_EFF_FEAT_LUT AND 
         set_source_files_properties(src/zvp_photo_edit.c src/zvp_double_exp.c src/zvp_darkroom.c
             PROPERTIES COMPILE_OPTIONS "-O3;-Wno-format-truncation")
     endif()
+endif()
+if(ZVP_EFF_FEAT_CRAW)
+    list(APPEND ZVP_LOGIC_SOURCES
+        src/zvp_craw.c
+        src/zvp_usb_rec.c
+    )
 endif()
 if(ZVP_EFF_FEAT_REC_LOCK)
     list(APPEND ZVP_LOGIC_SOURCES src/zvp_rec_lock.c)

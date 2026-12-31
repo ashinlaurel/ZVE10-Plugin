@@ -795,6 +795,29 @@ int zvp_bridge_init_color_cal_ops(zvp_color_cal_platform_ops_t *out_ops)
 }
 #endif /* ZVP_FEAT_COLOR_CAL */
 
+#if ZVP_FEAT_CRAW
+int zvp_bridge_init_craw_ops(zvp_craw_platform_ops_t *out_craw_ops)
+{
+    if (!out_craw_ops) {
+        return -1;
+    }
+    memset(out_craw_ops, 0, sizeof(*out_craw_ops));
+    out_craw_ops->phys_read              = zvp_hal_phys_read;
+    out_craw_ops->phys_write             = zvp_hal_phys_write;
+    out_craw_ops->dmm_alloc              = zvp_hal_dmm_alloc;
+    out_craw_ops->dmm_free               = zvp_hal_dmm_free;
+    out_craw_ops->fsys_open_direct       = zvp_hal_fsys_open_direct;
+    out_craw_ops->fsys_write_direct      = zvp_hal_fsys_write_direct;
+    out_craw_ops->fsys_close             = zvp_hal_fsys_close;
+    out_craw_ops->fsys_seek              = zvp_hal_fsys_seek;
+    out_craw_ops->fsys_write_file_direct = zvp_hal_fsys_write_file_direct;
+    out_craw_ops->fsys_get_free_mb       = zvp_hal_fsys_get_free_mb;
+    out_craw_ops->mono_ms                = zvp_monotonic_ms;
+    out_craw_ops->log_msg                = zvp_hal_log_msg;
+    return 0;
+}
+#endif
+
 #if ZVP_FEAT_NATIVE_TOUCH
 int zvp_bridge_init_menu_touch_ops(zvp_menu_touch_ops_t *out_ops)
 {

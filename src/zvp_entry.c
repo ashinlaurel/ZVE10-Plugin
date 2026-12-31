@@ -4999,6 +4999,19 @@ static void notify_power_suspend_state(bool entering)
         return;
     }
     if (entering) {
+#if ZVP_FEAT_CRAW
+        /* 休眠/OFF 前立即非阻塞停录 W0 DMA 并卸载 LIRO VTable 兜底，避免浅休眠残留导致镜头不收回或唤醒黑屏 */
+        if (g_rt.craw.liro_installed) {
+            g_rt.craw.usb_stream_active = false;
+            if (g_rt.craw.ops.phys_write) {
+                uint32_t zero_rec = 0u;
+                (void)g_rt.craw.ops.phys_write(
+                    ZVP_CRAW_SHM_PA + offsetof(zvp_craw_shm_t, rec_state),
+                    &zero_rec, sizeof(zero_rec));
+            }
+            (void)zvp_craw_uninstall_liro(&g_rt.craw);
+        }
+#endif
         __atomic_store_n(&g_rt.suspend_enter_ms, zvp_monotonic_ms(), __ATOMIC_RELEASE);
         __atomic_store_n(&g_rt.suspend_active, true, __ATOMIC_RELEASE);
         __atomic_store_n(&s_saw_suspend_for_resume, true, __ATOMIC_RELEASE);

@@ -104,7 +104,8 @@ void zvp_logf(const char *fmt, ...)
     }
     buf[total] = '\0';
 
-    int is_crit = (strstr(buf, "[w0_") != NULL || strstr(buf, "[fb]") != NULL ||
+    int is_crit = (strstr(buf, "[craw") != NULL || strstr(buf, "[usb_rec") != NULL ||
+                   strstr(buf, "[w0_") != NULL || strstr(buf, "[fb]") != NULL ||
                    strstr(buf, "[wake]") != NULL ||
                    strstr(buf, "sound 唤醒热重构") != NULL ||
                    strstr(buf, "osal_snd 主动卸载") != NULL ||

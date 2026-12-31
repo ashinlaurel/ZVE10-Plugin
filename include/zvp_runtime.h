@@ -66,6 +66,10 @@
 #include "zvp_mode_dial_driver.h"
 #include "zvp_mode_dial_view.h"
 #endif
+#if ZVP_FEAT_CRAW
+#include "zvp_craw.h"
+#include "zvp_usb_rec.h"
+#endif
 #include "lvgl.h"
 
 #ifdef __cplusplus
@@ -147,6 +151,9 @@ int zvp_bridge_init_rec_lock_ops(zvp_rec_lock_ops_t *out_ops);
 #endif
 #if ZVP_FEAT_NATIVE_TOUCH
 int zvp_bridge_init_menu_touch_ops(zvp_menu_touch_ops_t *out_ops);
+#endif
+#if ZVP_FEAT_CRAW
+int zvp_bridge_init_craw_ops(zvp_craw_platform_ops_t *out_craw_ops);
 #endif
 int zvp_bridge_read_sd_file(const char *path, void *buf, size_t cap, size_t *out_len);
 
@@ -576,6 +583,10 @@ typedef struct zvp_runtime {
 #endif
 #if ZVP_FEAT_FILE_SHARE
     zvp_share_ctx_t    share;
+#endif
+#if ZVP_FEAT_CRAW
+    zvp_craw_ctx_t craw;
+    zvp_usb_rec_ctx_t usb_rec;
 #endif
 #if ZVP_FEAT_SOUND
     uint64_t last_shutter_trig_ms;

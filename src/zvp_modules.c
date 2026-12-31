@@ -2026,7 +2026,144 @@ static const zvp_module_t k_mod_input = {
     .reset_factory   = mod_input_reset_factory,
 };
 
+#if ZVP_FEAT_CRAW
+#if ZVP_FEAT_HIRES
+static int usb_rec_set_og_cb(void *user, uint8_t og_preset)
+{
+    zvp_runtime_t *rt = (zvp_runtime_t *)user;
+    if (!rt) return -1;
+    zvp_opengate_mode_t want_og = (og_preset == 2u) ? ZVP_OPENGATE_MODE_BINNING_24P
+                                : (og_preset == 1u) ? ZVP_OPENGATE_MODE_BINNING_30P
+                                                    : ZVP_OPENGATE_MODE_OFF;
+    if (want_og != ZVP_OPENGATE_MODE_OFF) {
+        /* #175/#181：启用 OpenGate 前先确保机身切到原厂 HD 录制规格 */
+        zvp_movie_spec_t want_spec = (want_og == ZVP_OPENGATE_MODE_BINNING_24P)
+                                         ? ZVP_MOVIE_SPEC_HD_24P : ZVP_MOVIE_SPEC_HD_30P;
+        int mrc = zvp_bridge_sync_movie_rec_preset(want_spec);
+        if (mrc != 0) {
+            zvp_logf("[usb_rec] OpenGate blocked: HD sync rc=%d og_preset=%u",
+                     mrc, (unsigned)og_preset);
+            return mrc;
+        }
+    }
+    int rc = 0;
+    if (rt->opengate.mode != want_og) {
+        rc = zvp_opengate_set_mode(&rt->opengate, want_og);
+    }
+    if (rc == 0 && want_og == ZVP_OPENGATE_MODE_OFF) {
+        zvp_movie_spec_t want_spec = ZVP_MOVIE_SPEC_HD_30P;
+        (void)zvp_bridge_sync_movie_rec_preset(want_spec);
+    }
+    return rc;
+}
+
+static int usb_rec_get_og_cb(void *user)
+{
+    const zvp_runtime_t *rt = (const zvp_runtime_t *)user;
+    if (!rt) return 0;
+    if (rt->opengate.mode == ZVP_OPENGATE_MODE_BINNING_24P) return 2;
+    if (rt->opengate.mode == ZVP_OPENGATE_MODE_BINNING_30P) return 1;
+    return 0;
+}
+#endif
+
+static int mod_craw_init(zvp_runtime_t *rt, uint32_t c1_code)
+{
+    (void)c1_code;
+    zvp_craw_platform_ops_t craw_ops;
+    zvp_bridge_init_craw_ops(&craw_ops);
+    zvp_craw_init(&rt->craw, &craw_ops);
+    zvp_usb_rec_init(&rt->usb_rec, craw_ops.log_msg);
+    zvp_usb_rec_attach_craw(&rt->usb_rec, &rt->craw);
+#if ZVP_FEAT_HIRES
+    zvp_usb_rec_attach_opengate_cb(&rt->usb_rec, usb_rec_set_og_cb, usb_rec_get_og_cb, rt);
+#endif
+    return 0;
+}
+
+static bool mod_craw_tick(zvp_runtime_t *rt, uint64_t now_ms,
+                          bool *out_need_ui_refresh, bool *out_need_overlay_sync)
+{
+    (void)out_need_overlay_sync;
+    if (rt->craw.liro_installed &&
+        (rt->ui.active_page == ZVP_PAGE_IMAGING || rt->craw.mode != ZVP_CRAW_LIRO_BYPASS)) {
+        uint32_t prev_wseq  = rt->craw.shm_snap.write_seq;
+        uint32_t prev_rec   = rt->craw.shm_snap.rec_state;
+        uint32_t prev_flags = rt->craw.shm_snap.flags;
+        uint32_t prev_slots = rt->craw.total_slots;
+        uint8_t  prev_og    = (uint8_t)rt->opengate.mode;
+        (void)zvp_craw_poll_telemetry(&rt->craw, now_ms);
+        if (rt->ui.built && rt->input.menu_visible && rt->ui.active_page == ZVP_PAGE_IMAGING &&
+            (prev_wseq  != rt->craw.shm_snap.write_seq ||
+             prev_rec   != rt->craw.shm_snap.rec_state ||
+             prev_flags != rt->craw.shm_snap.flags ||
+             prev_slots != rt->craw.total_slots ||
+             prev_og    != (uint8_t)rt->opengate.mode)) {
+            if (out_need_ui_refresh) *out_need_ui_refresh = true;
+        }
+    }
+    (void)zvp_usb_rec_poll(&rt->usb_rec, now_ms, rt->craw.total_slots, rt->craw.frame_bytes);
+    return false;
+}
+
+static bool mod_craw_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
+{
+    (void)now_ms;
+    return rt->craw.liro_installed &&
+           (rt->ui.active_page == ZVP_PAGE_IMAGING || rt->craw.mode != ZVP_CRAW_LIRO_BYPASS);
+}
+
+static int mod_craw_reset_factory(zvp_runtime_t *rt)
+{
+    int rc = zvp_craw_shutdown(&rt->craw);
+    zvp_usb_rec_shutdown(&rt->usb_rec);
+    return rc;
+}
+
+static void mod_craw_power_quiesce(zvp_runtime_t *rt)
+{
+    /* 关机/OFF 首帧立即停录、卸载 LIRO VTable 并归还 100MiB DMM 池，避免拖到唤醒后才释放导致镜头不收回或黑屏 */
+    if (!rt) return;
+    if (!rt->craw.liro_installed && !rt->craw.pool_allocated &&
+        rt->craw.mode == ZVP_CRAW_LIRO_BYPASS && !rt->craw.usb_stream_active) {
+        return;
+    }
+    rt->craw.usb_stream_active = false;
+    (void)zvp_craw_set_mode(&rt->craw, ZVP_CRAW_LIRO_BYPASS);
+}
+
+static void mod_craw_on_resume(zvp_runtime_t *rt, const char *reason)
+{
+    (void)reason;
+    /* 唤醒后若无活跃 USB 拉流会话，安全切回 BYPASS 并卸载 LIRO / 释放 DMM 池，防黑屏/无法录制/USB 异常 */
+    if (rt && (rt->craw.liro_installed || rt->craw.pool_allocated) &&
+        !rt->craw.usb_stream_active) {
+        (void)zvp_craw_set_mode(&rt->craw, ZVP_CRAW_LIRO_BYPASS);
+    }
+}
+
+static void mod_craw_shutdown(zvp_runtime_t *rt)
+{
+    (void)zvp_craw_shutdown(&rt->craw);
+    zvp_usb_rec_shutdown(&rt->usb_rec);
+}
+
+static const zvp_module_t k_mod_craw = {
+    .name             = "craw",
+    .init             = mod_craw_init,
+    .tick             = mod_craw_tick,
+    .needs_fast_tick  = mod_craw_needs_fast_tick,
+    .on_power_quiesce = mod_craw_power_quiesce,
+    .on_resume        = mod_craw_on_resume,
+    .reset_factory    = mod_craw_reset_factory,
+    .shutdown         = mod_craw_shutdown,
+};
+#endif /* ZVP_FEAT_CRAW */
+
 static const zvp_module_t *const k_modules[] = {
+#if ZVP_FEAT_CRAW
+    &k_mod_craw,
+#endif
 #if ZVP_FEAT_HIRES
     &k_mod_hires,
     &k_mod_opengate,
