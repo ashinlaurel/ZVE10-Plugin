@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+#define ZVP_CAL_MAX_WAKE_REAPPLY 1u /* 保留旧宏兼容；唤醒恢复已改由 VPH 稳态门禁 + 冷却节流保护 (#203/#204) */
+
 /* ============================================================================
  * Sony ZV-E10 VPH 面板硬件校色引擎协议定义 (基于真机 DRAM 与 av-cam.bin 实证)
  * - 纯 RAM 活跃工作槽位注入，绝不写入 Backup Flash
@@ -236,6 +238,11 @@ typedef struct zvp_color_cal_ctx {
     zvp_cal_hw_payload_t src_applied[ZVP_CAL_VPH_SRC_COUNT];
 
     uint32_t reapply_count;
+    uint32_t wake_reapply_count; /* 本次开机会话内唤醒重刷次数（#180 上限 1 次） */
+    uint32_t last_verify_src_sel;
+    uint32_t last_verify_active_slot;
+    uint8_t  last_verify_dirty_flag;
+    bool     last_verify_src_restored;
     uint8_t  boot_reapply_stage;    /* 0=未安排/已完成, 1..3=冷启动多阶段补刷待执行阶段 */
     uint64_t boot_reapply_due_ms;   /* 下次冷启动补刷触发时间 */
     int      last_apply_rc;
@@ -290,6 +297,7 @@ int  zvp_color_cal_step_param_ex(zvp_color_cal_ctx_t *ctx, zvp_cal_param_t param
 void zvp_color_cal_flush_sources(zvp_color_cal_ctx_t *ctx);
 int  zvp_color_cal_reset_params(zvp_color_cal_ctx_t *ctx, bool persist_cfg, uint64_t now_ms);
 int  zvp_color_cal_verify_once(zvp_color_cal_ctx_t *ctx);
+int  zvp_color_cal_on_liveview_ready(zvp_color_cal_ctx_t *ctx, uint64_t now_ms);
 bool zvp_color_cal_needs_fast_tick(const zvp_color_cal_ctx_t *ctx);
 void zvp_color_cal_tick(zvp_color_cal_ctx_t *ctx, uint64_t now_ms);
 int  zvp_color_cal_flush_cfg(zvp_color_cal_ctx_t *ctx);

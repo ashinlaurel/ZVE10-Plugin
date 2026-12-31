@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <string.h>
 #include "zvp_module.h"
 #include "zvp_runtime.h"
@@ -22,6 +23,11 @@
 /* ============================================================================
  * 统一模块生命周期注册表 k_modules[] (zvp_module_t)
  * ========================================================================== */
+
+/* 唤醒后额外等待原厂 VPH/viewUnified2 稳定的时间，错开原生调用与颜色写入 (#180/#192/#193) */
+#define ZVP_WAKE_EXTRA_SETTLE_MS 1200u
+/* The clock starts with the camera. Up to here a "wake" is still the start itself. */
+#define ZVP_START_WINDOW_MS 60000u
 
 #if ZVP_FEAT_LUT
 static void process_lut_resume_and_watchdog(zvp_runtime_t *rt, uint64_t now)
@@ -107,7 +113,12 @@ static void process_lut_resume_and_watchdog(zvp_runtime_t *rt, uint64_t now)
                 s_next_preview_retry_ms = 0u;
             } else {
                 /* 唤醒后 viewUnified2.so 重建可能尚未就绪：静默窗口内仅挂起，窗口结束后再低频退避重试 */
-                if (rt->lut_resume_retry_left == 0u) {
+                if (was_resume_ev && now > ZVP_START_WINDOW_MS) {
+                    /* After a real sleep the native view may stay unready, and calling it
+                     * again and again held up the UI until the screen stayed black (#193).
+                     * One try is enough: the filter itself is already back. */
+                    rt->lut_resume_retry_left = 0u;
+                } else if (rt->lut_resume_retry_left == 0u) {
                     rt->lut_resume_retry_left = 6u;
                 }
                 s_next_preview_retry_ms = rt->lut.preview_hold ? 0u : (now + 1500u);
@@ -1396,6 +1407,13 @@ static int mod_color_cal_init(zvp_runtime_t *rt, uint32_t c1_code)
     zvp_color_cal_platform_ops_t ccops;
     zvp_bridge_init_color_cal_ops(&ccops);
     zvp_color_cal_init(&rt->color_cal, &ccops);
+    rt->vdf_yuv_ready = false;
+    rt->vdf_yuv_ever_seen = false;
+    rt->cal_rearm_pending = false;
+    rt->cal_boot_lv_done = false;
+    rt->cal_resume_retries = 0u;
+    rt->cal_resume_wait_since_ms = 0u;
+    rt->cal_resume_next_ms = 0u;
     return 0;
 }
 
@@ -1422,28 +1440,107 @@ static bool mod_color_cal_tick(zvp_runtime_t *rt, uint64_t now_ms,
     if (zvp_runtime_is_power_quiescing()) {
         return false;
     }
-    /* 唤醒静默窗口内跳过原生亮度 Model 查询与 VPH /dev/mem 补刷，结束后再错峰 300ms 恢复 (Issue #152) */
+    /* 唤醒静默窗口内跳过原生亮度 Model 查询与 VPH /dev/mem 补刷，结束后再错峰 1200ms 恢复 (#152/#180) */
     if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms) {
         return false;
     }
     if (rt->cal_resume_pending &&
-        (rt->wake_quiet_until_ms == 0u || now_ms >= rt->wake_quiet_until_ms + 300u)) {
-        char reason_buf[24];
-        snprintf(reason_buf, sizeof(reason_buf), "%s",
-                 rt->cal_resume_reason[0] ? rt->cal_resume_reason : "?");
-        rt->cal_resume_pending = false;
-        rt->cal_resume_reason[0] = '\0';
-        zvp_logf("[wake] cal restore begin (%s)", reason_buf);
-        int vrc = zvp_color_cal_verify_once(&rt->color_cal);
-        zvp_logf("[wake] cal restore end rc=%d reapply=%u src=%u",
-                 vrc,
-                 (unsigned)rt->color_cal.reapply_count,
-                 (unsigned)rt->color_cal.src_active_count);
-        if (vrc > 0) {
-            zvp_logf("[cal] 休眠/息屏唤醒(%s)检测到重置，已重刷源模板 (#%u src=%u)",
-                     reason_buf,
-                     (unsigned)rt->color_cal.reapply_count,
-                     (unsigned)rt->color_cal.src_active_count);
+        (rt->wake_quiet_until_ms == 0u || now_ms >= rt->wake_quiet_until_ms + ZVP_WAKE_EXTRA_SETTLE_MS) &&
+        (rt->cal_resume_next_ms == 0u || now_ms >= rt->cal_resume_next_ms)) {
+        bool vdf_ever = __atomic_load_n(&rt->vdf_yuv_ever_seen, __ATOMIC_ACQUIRE);
+        bool vdf_ready = __atomic_load_n(&rt->vdf_yuv_ready, __ATOMIC_ACQUIRE);
+        bool cal_on = rt->color_cal.enabled || rt->color_cal.false_color ||
+                      (rt->color_cal.monitor_lut > ZVP_CAL_MON_OFF &&
+                       rt->color_cal.monitor_lut < ZVP_CAL_MON_COUNT);
+        if (!cal_on) {
+            rt->cal_resume_pending = false;
+            rt->cal_resume_reason[0] = '\0';
+            rt->cal_resume_retries = 0u;
+            rt->cal_resume_wait_since_ms = 0u;
+            rt->cal_resume_next_ms = 0u;
+        } else {
+            if (rt->cal_resume_wait_since_ms == 0u) {
+                rt->cal_resume_wait_since_ms = now_ms;
+            }
+            uint64_t waited_ms = (now_ms >= rt->cal_resume_wait_since_ms)
+                                     ? (now_ms - rt->cal_resume_wait_since_ms) : 0u;
+            /* 仅在确实观测到 VdfCh(41) 进入 (0,0,0,0) 黑屏隐藏态时阻塞等待其恢复；
+             * 若本次开机固件从未调用 setYUVLayout 钩子，则直接依靠 VPH 稳态门禁校验 */
+            if (vdf_ever && !vdf_ready) {
+                if (waited_ms < 6000u) {
+                    rt->cal_resume_next_ms = now_ms + 400u;
+                    return false;
+                }
+                zvp_logf("[wake] cal restore deferred-skip: LiveView still hidden after %llums (%s)",
+                         (unsigned long long)waited_ms,
+                         rt->cal_resume_reason[0] ? rt->cal_resume_reason : "?");
+                rt->cal_resume_pending = false;
+                rt->cal_resume_reason[0] = '\0';
+                rt->cal_resume_retries = 0u;
+                rt->cal_resume_wait_since_ms = 0u;
+                rt->cal_resume_next_ms = 0u;
+            } else {
+                char reason_buf[24];
+                snprintf(reason_buf, sizeof(reason_buf), "%s",
+                         rt->cal_resume_reason[0] ? rt->cal_resume_reason : "?");
+                zvp_logf("[wake] cal restore begin (%s vdf=%d ever=%d waited=%llums try=%u)",
+                         reason_buf, vdf_ready ? 1 : 0, vdf_ever ? 1 : 0,
+                         (unsigned long long)waited_ms, (unsigned)rt->cal_resume_retries);
+                int vrc = zvp_color_cal_verify_once(&rt->color_cal);
+                if (vrc == -EBUSY && rt->cal_resume_retries < 10u) {
+                    rt->cal_resume_retries++;
+                    rt->cal_resume_next_ms = now_ms + 300u;
+                    zvp_logf("[wake] cal restore busy (slot=%u src_sel=%u dirty=%u), retry #%u",
+                             (unsigned)rt->color_cal.last_verify_active_slot,
+                             (unsigned)rt->color_cal.last_verify_src_sel,
+                             (unsigned)rt->color_cal.last_verify_dirty_flag,
+                             (unsigned)rt->cal_resume_retries);
+                    return false;
+                }
+                rt->cal_resume_pending = false;
+                rt->cal_resume_reason[0] = '\0';
+                rt->cal_resume_retries = 0u;
+                rt->cal_resume_wait_since_ms = 0u;
+                rt->cal_resume_next_ms = 0u;
+                zvp_logf("[wake] cal restore end rc=%d reapply=%u wake_reapply=%u slot=%u src_sel=%u dirty=%u src_restored=%d",
+                         vrc,
+                         (unsigned)rt->color_cal.reapply_count,
+                         (unsigned)rt->color_cal.wake_reapply_count,
+                         (unsigned)rt->color_cal.last_verify_active_slot,
+                         (unsigned)rt->color_cal.last_verify_src_sel,
+                         (unsigned)rt->color_cal.last_verify_dirty_flag,
+                         rt->color_cal.last_verify_src_restored ? 1 : 0);
+                if (vrc > 0) {
+                    zvp_logf("[cal] 休眠/息屏唤醒(%s)检测到重置，已按需恢复 (#%u wake=%u src_sel=%u src_restored=%d)",
+                             reason_buf,
+                             (unsigned)rt->color_cal.reapply_count,
+                             (unsigned)rt->color_cal.wake_reapply_count,
+                             (unsigned)rt->color_cal.last_verify_src_sel,
+                             rt->color_cal.last_verify_src_restored ? 1 : 0);
+                } else if (vrc == -EAGAIN && rt->color_cal.wake_reapply_count > 0u) {
+                    zvp_logf("[cal] 唤醒重刷已达上限，本次仅校验不下发 (wake=%u)",
+                             (unsigned)rt->color_cal.wake_reapply_count);
+                }
+            }
+        }
+    }
+    /* 冷启动 LiveView (VdfCh 41 setYUV) 首次就绪事件驱动校色补刷 (#203) */
+    if (!rt->cal_resume_pending &&
+        __atomic_exchange_n(&rt->cal_rearm_pending, false, __ATOMIC_ACQ_REL)) {
+        if (!rt->cal_boot_lv_done) {
+            int lvrc = zvp_color_cal_on_liveview_ready(&rt->color_cal, now_ms);
+            if (lvrc == -EBUSY) {
+                __atomic_store_n(&rt->cal_rearm_pending, true, __ATOMIC_RELEASE);
+            } else {
+                rt->cal_boot_lv_done = true;
+                zvp_logf("[cal] liveview ready check rc=%d reapply=%u slot=%u src_sel=%u dirty=%u src_restored=%d",
+                         lvrc,
+                         (unsigned)rt->color_cal.reapply_count,
+                         (unsigned)rt->color_cal.last_verify_active_slot,
+                         (unsigned)rt->color_cal.last_verify_src_sel,
+                         (unsigned)rt->color_cal.last_verify_dirty_flag,
+                         rt->color_cal.last_verify_src_restored ? 1 : 0);
+            }
         }
     }
     uint32_t prev_cal_reapply = rt->color_cal.reapply_count;
@@ -1469,13 +1566,21 @@ static bool mod_color_cal_tick(zvp_runtime_t *rt, uint64_t now_ms,
 
 static bool mod_color_cal_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
 {
-    (void)now_ms;
+    if (rt->cal_resume_pending && (rt->cal_resume_next_ms == 0u || now_ms >= rt->cal_resume_next_ms)) {
+        return true;
+    }
+    if (!rt->cal_boot_lv_done && __atomic_load_n(&rt->cal_rearm_pending, __ATOMIC_ACQUIRE)) {
+        return true;
+    }
     return zvp_color_cal_needs_fast_tick(&rt->color_cal);
 }
 
 static void mod_color_cal_resume(zvp_runtime_t *rt, const char *reason)
 {
     rt->cal_resume_pending = true;
+    rt->cal_resume_retries = 0u;
+    rt->cal_resume_wait_since_ms = 0u;
+    rt->cal_resume_next_ms = 0u;
     snprintf(rt->cal_resume_reason, sizeof(rt->cal_resume_reason), "%s",
              reason ? reason : "?");
 }
@@ -1484,6 +1589,9 @@ static int mod_color_cal_reset_factory(zvp_runtime_t *rt)
 {
     rt->cal_resume_pending = false;
     rt->cal_resume_reason[0] = '\0';
+    rt->cal_resume_retries = 0u;
+    rt->cal_resume_wait_since_ms = 0u;
+    rt->cal_resume_next_ms = 0u;
     return zvp_color_cal_shutdown_reset(&rt->color_cal, true);
 }
 
@@ -1610,7 +1718,7 @@ static bool mod_rec_lock_tick(zvp_runtime_t *rt, uint64_t now_ms,
         return false;
     }
     /* 唤醒静默窗口内暂缓 rec_lock 轮询，避免唤醒瞬间敲打 viewUnified2.so 原厂 WB 读取 (Issue #152) */
-    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms) {
+    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms + ZVP_WAKE_EXTRA_SETTLE_MS) {
         return false;
     }
     bool overlay_dirty = false;
@@ -1636,7 +1744,7 @@ static bool mod_rec_lock_tick(zvp_runtime_t *rt, uint64_t now_ms,
 
 static bool mod_rec_lock_needs_fast_tick(const zvp_runtime_t *rt, uint64_t now_ms)
 {
-    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms) {
+    if (rt->wake_quiet_until_ms != 0u && now_ms < rt->wake_quiet_until_ms + ZVP_WAKE_EXTRA_SETTLE_MS) {
         return false;
     }
     uint32_t cur_seq = __atomic_load_n(&rt->input.awb_lock_toggle_seq, __ATOMIC_ACQUIRE);
